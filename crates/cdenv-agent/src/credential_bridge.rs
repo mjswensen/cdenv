@@ -214,6 +214,7 @@ where
     let stream_admission = Arc::new(Semaphore::new(MAX_BROKER_STREAMS));
     let recipients = Arc::new(Mutex::new(HashMap::<u32, mpsc::Sender<BrokerFrame>>::new()));
     let next_stream = Arc::new(AtomicU32::new(2));
+    let allocated = next_stream.clone();
 
     let credential_accept = accept_loop(
         credential,
@@ -253,8 +254,14 @@ where
                         send_queued(&outgoing_tx, &byte_admission, BrokerFrame::new(BrokerFrameKind::HealthAck, 0, Vec::new())?).await?;
                     }
                     BrokerFrameKind::CredentialResult | BrokerFrameKind::StreamData | BrokerFrameKind::StreamClose | BrokerFrameKind::Error => {
-                        let recipient = recipients.lock().await.get(&frame.stream_id).cloned().ok_or(BrokerProtocolError::UnknownStream)?;
-                        recipient.send(frame).await.map_err(|_| BrokerProtocolError::UnknownStream)?;
+                        // Ids are allocated monotonically, so an allocated id without a live
+                        // recipient is retired: its host terminal crossed our own. Drop it.
+                        let recipient = recipients.lock().await.get(&frame.stream_id).cloned();
+                        if let Some(recipient) = recipient {
+                            let _ = recipient.send(frame).await;
+                        } else if !(2..allocated.load(Ordering::Relaxed)).contains(&frame.stream_id) {
+                            break Err(BrokerProtocolError::UnknownStream.into());
+                        }
                     }
                     _ => break Err(BrokerProtocolError::Kind.into()),
                 }
@@ -354,7 +361,11 @@ async fn accept_loop(
                     let cancel_outgoing = outgoing.clone();
                     let cancel_bytes = bytes.clone();
                     let result = serve_local_socket(socket, kind, stream_id, outgoing, bytes, rx).await;
+                    // Only agent streams use the close/ack contract. A lookup is a single
+                    // request/response the host keeps no state for, so a local failure
+                    // sends nothing; its late result is dropped as a retired id.
                     if result.is_err()
+                        && matches!(kind, EndpointKind::Agent)
                         && let Ok(frame) = BrokerFrame::new(BrokerFrameKind::Cancel, stream_id, Vec::new())
                     {
                         let _ = send_queued(&cancel_outgoing, &cancel_bytes, frame).await;
@@ -454,25 +465,32 @@ async fn serve_agent_socket(
         BrokerFrame::new(BrokerFrameKind::AgentOpen, stream_id, Vec::new())?,
     )
     .await?;
+    // Agent close contract: exactly one terminal per side. Ours is StreamClose on
+    // local EOF, else Cancel, which also acknowledges a host StreamClose or Error so
+    // the host can retire its drain state. Returning Err makes accept_loop send Cancel.
     loop {
-        let packet = match tokio::time::timeout(
-            cdenv_core::credential_broker::BROKER_OPERATION_TIMEOUT,
-            read_agent_packet(&mut local_read),
-        )
-        .await
-        {
-            Ok(Ok(Some(packet))) => packet,
-            Ok(Ok(None)) => {
-                send_queued(
-                    &outgoing,
-                    &bytes,
-                    BrokerFrame::new(BrokerFrameKind::StreamClose, stream_id, Vec::new())?,
-                )
-                .await?;
-                return Ok(());
+        let packet = tokio::select! {
+            read = tokio::time::timeout(
+                cdenv_core::credential_broker::BROKER_OPERATION_TIMEOUT,
+                read_agent_packet(&mut local_read),
+            ) => match read {
+                Ok(Ok(Some(packet))) => packet,
+                Ok(Ok(None)) => {
+                    send_queued(
+                        &outgoing,
+                        &bytes,
+                        BrokerFrame::new(BrokerFrameKind::StreamClose, stream_id, Vec::new())?,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(CredentialBridgeError::Timeout),
+            },
+            frame = incoming.recv() => {
+                let frame = frame.ok_or(BrokerProtocolError::UnknownStream)?;
+                return acknowledge_host_close(&frame, &mut local_write, stream_id, &outgoing, &bytes).await;
             }
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Err(CredentialBridgeError::Timeout),
         };
         send_queued(
             &outgoing,
@@ -498,22 +516,40 @@ async fn serve_agent_socket(
                 .map_err(|_| CredentialBridgeError::Timeout)?
                 .map_err(|_| CredentialBridgeError::Io)?;
             }
-            BrokerFrameKind::StreamClose | BrokerFrameKind::Error => {
-                local_write
-                    .shutdown()
-                    .await
-                    .map_err(|_| CredentialBridgeError::Io)?;
-                // Let accept_loop send Cancel to acknowledge a rejected open;
-                // the host can then retire its bounded in-flight drain state.
-                return if frame.kind == BrokerFrameKind::Error {
-                    Err(CredentialBridgeError::Io)
-                } else {
-                    Ok(())
-                };
+            _ => {
+                return acknowledge_host_close(
+                    &frame,
+                    &mut local_write,
+                    stream_id,
+                    &outgoing,
+                    &bytes,
+                )
+                .await;
             }
-            _ => return Err(BrokerProtocolError::Kind.into()),
         }
     }
+}
+
+async fn acknowledge_host_close(
+    frame: &BrokerFrame,
+    local_write: &mut tokio::net::unix::OwnedWriteHalf,
+    stream_id: u32,
+    outgoing: &mpsc::Sender<QueuedFrame>,
+    bytes: &Arc<Semaphore>,
+) -> Result<(), CredentialBridgeError> {
+    if !matches!(
+        frame.kind,
+        BrokerFrameKind::StreamClose | BrokerFrameKind::Error
+    ) {
+        return Err(BrokerProtocolError::Kind.into());
+    }
+    let _ = local_write.shutdown().await;
+    send_queued(
+        outgoing,
+        bytes,
+        BrokerFrame::new(BrokerFrameKind::Cancel, stream_id, Vec::new())?,
+    )
+    .await
 }
 
 async fn read_agent_packet(
@@ -907,6 +943,298 @@ mod tests {
         assert_eq!(cancelled.stream_id, open.stream_id);
         task.abort();
         let _ = task.await;
+    }
+
+    async fn ready_bridge() -> (
+        tempfile::TempDir,
+        tokio::task::JoinHandle<Result<(), CredentialBridgeError>>,
+        tokio::io::DuplexStream,
+    ) {
+        let temporary = tempfile::tempdir().expect("temporary");
+        fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o700))
+            .expect("private parent");
+        let runtime = temporary.path().join("runtime");
+        let (bridge, mut host) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            serve_credential_bridge(bridge, &runtime, &CredentialGrants::default()).await
+        });
+        write_frame(
+            &mut host,
+            &BrokerFrame::new(
+                BrokerFrameKind::Hello,
+                0,
+                identity(1).encode().expect("identity"),
+            )
+            .expect("hello"),
+        )
+        .await
+        .expect("hello");
+        for (expected, reply) in [
+            (BrokerFrameKind::HelloAck, None),
+            (
+                BrokerFrameKind::IdentityRequest,
+                Some((BrokerFrameKind::Error, 1)),
+            ),
+            (
+                BrokerFrameKind::Health,
+                Some((BrokerFrameKind::HealthAck, 0)),
+            ),
+        ] {
+            assert_eq!(
+                read_frame(&mut host)
+                    .await
+                    .expect("read")
+                    .expect("setup")
+                    .kind,
+                expected
+            );
+            if let Some((kind, id)) = reply {
+                write_frame(
+                    &mut host,
+                    &BrokerFrame::new(kind, id, vec![]).expect("reply"),
+                )
+                .await
+                .expect("reply");
+            }
+        }
+        (temporary, task, host)
+    }
+
+    /// A late host terminal frame for a stream the bridge already closed
+    /// locally must be dropped; never-allocated ids still fail closed.
+    #[tokio::test]
+    async fn local_close_before_rejected_open_error_keeps_bridge_alive() {
+        // (exchange before local close, host terminal frame crossing the bridge's StreamClose)
+        for (exchange, late) in [
+            (false, BrokerFrameKind::Error),
+            (true, BrokerFrameKind::StreamClose),
+        ] {
+            let (temporary, task, mut host) = ready_bridge().await;
+            let mut client =
+                UnixStream::connect(temporary.path().join("runtime").join(SSH_AGENT_SOCKET_NAME))
+                    .await
+                    .expect("agent client");
+            let open = read_frame(&mut host).await.expect("read").expect("open");
+            assert_eq!(open.kind, BrokerFrameKind::AgentOpen);
+            if exchange {
+                client.write_all(&[0, 0, 0, 1, 11]).await.expect("request");
+                let request = read_frame(&mut host).await.expect("read").expect("request");
+                assert_eq!(
+                    (request.kind, request.stream_id),
+                    (BrokerFrameKind::StreamData, open.stream_id)
+                );
+                write_frame(
+                    &mut host,
+                    &BrokerFrame::new(
+                        BrokerFrameKind::StreamData,
+                        open.stream_id,
+                        vec![0, 0, 0, 1, 12],
+                    )
+                    .expect("response"),
+                )
+                .await
+                .expect("response");
+                let mut response = [0; 5];
+                client
+                    .read_exact(&mut response)
+                    .await
+                    .expect("client response");
+            }
+            drop(client);
+            let closed =
+                tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(&mut host))
+                    .await
+                    .expect("close deadline")
+                    .expect("read")
+                    .expect("local close");
+            assert_eq!(
+                (closed.kind, closed.stream_id),
+                (BrokerFrameKind::StreamClose, open.stream_id)
+            );
+            // Let the stream task drop its receiver and retire the recipient.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            write_frame(
+                &mut host,
+                &BrokerFrame::new(late, open.stream_id, vec![]).expect("late"),
+            )
+            .await
+            .expect("late");
+            write_frame(
+                &mut host,
+                &BrokerFrame::new(BrokerFrameKind::Health, 0, vec![]).expect("health"),
+            )
+            .await
+            .expect("health");
+            let ack =
+                tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(&mut host))
+                    .await
+                    .expect("health deadline")
+                    .expect("read");
+            let Some(ack) = ack else {
+                panic!(
+                    "late {late:?} after local close (exchange={exchange}) tore down bridge: {:?}",
+                    task.await.expect("task")
+                );
+            };
+            assert_eq!(ack.kind, BrokerFrameKind::HealthAck);
+            write_frame(
+                &mut host,
+                &BrokerFrame::new(BrokerFrameKind::Error, 9999, vec![]).expect("unknown"),
+            )
+            .await
+            .expect("unknown");
+            assert!(matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), task)
+                    .await
+                    .expect("unknown deadline")
+                    .expect("task"),
+                Err(CredentialBridgeError::Protocol(
+                    BrokerProtocolError::UnknownStream
+                ))
+            ));
+        }
+    }
+
+    /// A host close for an idle stream reaches the local client without waiting
+    /// for its next packet and is acknowledged with exactly one Cancel.
+    #[tokio::test]
+    async fn idle_host_close_reaches_client_and_is_acknowledged_once() {
+        let (temporary, task, mut host) = ready_bridge().await;
+        let mut client =
+            UnixStream::connect(temporary.path().join("runtime").join(SSH_AGENT_SOCKET_NAME))
+                .await
+                .expect("agent client");
+        let open = read_frame(&mut host).await.expect("read").expect("open");
+        assert_eq!(open.kind, BrokerFrameKind::AgentOpen);
+        write_frame(
+            &mut host,
+            &BrokerFrame::new(BrokerFrameKind::StreamClose, open.stream_id, vec![])
+                .expect("revoked"),
+        )
+        .await
+        .expect("revoked");
+        let mut rest = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.read_to_end(&mut rest),
+        )
+        .await
+        .expect("client EOF deadline")
+        .expect("client EOF");
+        assert!(rest.is_empty());
+        let ack = tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(&mut host))
+            .await
+            .expect("ack deadline")
+            .expect("read")
+            .expect("ack");
+        assert_eq!(
+            (ack.kind, ack.stream_id),
+            (BrokerFrameKind::Cancel, open.stream_id)
+        );
+        drop(client);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        write_frame(
+            &mut host,
+            &BrokerFrame::new(BrokerFrameKind::Health, 0, vec![]).expect("health"),
+        )
+        .await
+        .expect("health");
+        let next = tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(&mut host))
+            .await
+            .expect("health deadline")
+            .expect("read")
+            .expect("next frame");
+        assert_eq!(
+            next.kind,
+            BrokerFrameKind::HealthAck,
+            "exactly one terminal for the stream"
+        );
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// A failed lookup client is local-only: no Cancel reaches the host, the late
+    /// result is dropped, and never-allocated ids still fail closed.
+    #[tokio::test]
+    async fn failed_credential_client_sends_no_cancel_and_keeps_bridge_alive() {
+        let (temporary, task, mut host) = ready_bridge().await;
+        let socket = temporary
+            .path()
+            .join("runtime")
+            .join(CREDENTIAL_SOCKET_NAME);
+        let mut oversized = UnixStream::connect(&socket)
+            .await
+            .expect("oversized client");
+        oversized
+            .write_all(&vec![b'x'; MAX_BROKER_FRAME_BYTES + 1])
+            .await
+            .expect("oversized request");
+        drop(oversized);
+        let mut client = UnixStream::connect(&socket)
+            .await
+            .expect("credential client");
+        client
+            .write_all(b"protocol=https\n")
+            .await
+            .expect("request");
+        client.shutdown().await.expect("request EOF");
+        let lookup = tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(&mut host))
+            .await
+            .expect("lookup deadline")
+            .expect("read")
+            .expect("lookup");
+        assert_eq!(lookup.kind, BrokerFrameKind::CredentialLookup);
+        assert_eq!(lookup.payload(), b"protocol=https\n");
+        drop(client);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        write_frame(
+            &mut host,
+            &BrokerFrame::new(
+                BrokerFrameKind::CredentialResult,
+                lookup.stream_id,
+                b"password=late\n".to_vec(),
+            )
+            .expect("late result"),
+        )
+        .await
+        .expect("late result");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        write_frame(
+            &mut host,
+            &BrokerFrame::new(BrokerFrameKind::Health, 0, vec![]).expect("health"),
+        )
+        .await
+        .expect("health");
+        let next = tokio::time::timeout(std::time::Duration::from_secs(1), read_frame(&mut host))
+            .await
+            .expect("health deadline")
+            .expect("read");
+        let Some(next) = next else {
+            panic!(
+                "failed lookup tore down bridge: {:?}",
+                task.await.expect("task")
+            );
+        };
+        assert_eq!(
+            (next.kind, next.stream_id),
+            (BrokerFrameKind::HealthAck, 0),
+            "no frame for failed lookup streams"
+        );
+        write_frame(
+            &mut host,
+            &BrokerFrame::new(BrokerFrameKind::Error, 9999, vec![]).expect("unknown"),
+        )
+        .await
+        .expect("unknown");
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), task)
+                .await
+                .expect("unknown deadline")
+                .expect("task"),
+            Err(CredentialBridgeError::Protocol(
+                BrokerProtocolError::UnknownStream
+            ))
+        ));
     }
 
     #[test]

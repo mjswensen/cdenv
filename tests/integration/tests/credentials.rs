@@ -1448,6 +1448,16 @@ struct AgentWorkflow {
 
 impl AgentWorkflow {
     fn create(directory: &Path, key: &Path, selected: &Path, automatic: &Path) -> Self {
+        Self::with_https(directory, key, selected, automatic, None)
+    }
+
+    fn with_https(
+        directory: &Path,
+        key: &Path,
+        selected: &Path,
+        automatic: &Path,
+        origin: Option<&str>,
+    ) -> Self {
         let binary = PathBuf::from(
             std::env::var_os("CDENV_CREDENTIAL_TEST_BINARY")
                 .expect("xtask must provide the packaged cdenv binary"),
@@ -1507,6 +1517,22 @@ impl AgentWorkflow {
             ),
             "select agent",
         );
+        if let Some(origin) = origin {
+            require_success(
+                &workflow.invoke(
+                    &[
+                        "credentials",
+                        "enable",
+                        &workflow.workspace,
+                        "git-https",
+                        "--host",
+                        origin,
+                    ],
+                    automatic,
+                ),
+                "stage HTTPS origin",
+            );
+        }
         require_success(
             &workflow.invoke(
                 &[
@@ -1796,6 +1822,393 @@ fn packaged_ssh_agent_simulated_confirmation_allow_reject_timeout_recovery_and_c
     let survived = unrelated.finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
     require_success(&survived, "unrelated client survived confirmation timeout");
     assert_eq!(survived.stdout, b"survived");
+}
+
+const REVOCATION_ORIGIN: &str = "https://credential.test:9443";
+const REVOCATION_CURRENT_TOKEN: &str = "credential-revocation-current-token";
+// No HTTPS server is needed: `git credential fill` exercises only the managed
+// helper, the broker, and the host helper chain for the granted origin.
+const REVOCATION_LOOKUP: &str = "printf 'protocol=https\\nhost=credential.test:9443\\npath=team/repo.git\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill";
+// Bounded checkout-marker gates and atomic result records shared by the
+// long-lived old-client scripts.
+const REVOCATION_SHELL_PRELUDE: &str = "set -u; gate() { i=0; while [ ! -f \"$1\" ]; do i=$((i + 1)); [ \"$i\" -le 1200 ] || exit 40; sleep 0.05; done; }; record() { printf '%s' \"$2\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; };";
+
+// A process killed through its group may linger as a zombie until reparented.
+fn process_exited(pid: &str) -> bool {
+    Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .is_ok_and(|output| {
+            !output.status.success() || output.stdout.trim_ascii().starts_with(b"Z")
+        })
+}
+
+// Resumes a deliberately stopped supervisor even when an assertion fails.
+struct StoppedProcess(String);
+
+impl StoppedProcess {
+    fn stop(pid: String) -> Self {
+        require_success(
+            &Command::new("kill")
+                .args(["-STOP", &pid])
+                .output()
+                .expect("stop process"),
+            "stop supervisor",
+        );
+        Self(pid)
+    }
+}
+
+impl Drop for StoppedProcess {
+    fn drop(&mut self) {
+        let _ = Command::new("kill").args(["-CONT", &self.0]).status();
+    }
+}
+
+impl AgentWorkflow {
+    fn supervisor_pid(&self) -> String {
+        let state = self
+            .root
+            .join("workspaces")
+            .join(&self.workspace)
+            .join("runtime/supervisor.json");
+        let supervisor: serde_json::Value =
+            serde_json::from_slice(&fs::read(state).expect("supervisor state"))
+                .expect("supervisor state JSON");
+        supervisor["pid"]
+            .as_u64()
+            .expect("supervisor PID")
+            .to_string()
+    }
+
+    fn status(&self, automatic: &Path) -> serde_json::Value {
+        let status = self
+            .spawn(
+                &["credentials", "status", &self.workspace, "--json"],
+                automatic,
+            )
+            .finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
+        require_success(&status, "credential status");
+        serde_json::from_slice(&status.stdout).expect("status JSON")
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the synchronized revocation phases remain explicit and auditable"
+)]
+fn packaged_revocation_suppresses_pending_operations_and_denies_old_clients() {
+    let shared = std::env::var_os("CDENV_INTEGRATION_SHARED_TMP")
+        .map_or_else(std::env::temp_dir, PathBuf::from);
+    let temporary = tempfile::Builder::new()
+        .prefix("cdenv-revocation-")
+        .tempdir_in(shared)
+        .expect("temporary");
+    let agent = Agent::start(temporary.path());
+    let socket = temporary.path().join("confirmation.sock");
+    let policy = temporary.path().join("confirmation-policy");
+    let pending = temporary.path().join("confirmation-pending");
+    fs::write(&policy, "allow").expect("allow policy");
+    let _confirmation = BoundedChild(Some(
+        Command::new(env!("CARGO_BIN_EXE_credential-confirmation-agent"))
+            .args([&socket, &agent.socket, &policy, &pending])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("simulated confirmation agent"),
+    ));
+    wait_for_path(&socket, "simulated confirmation agent");
+    let workflow = AgentWorkflow::with_https(
+        temporary.path(),
+        &agent.public_key,
+        &socket,
+        &agent.socket,
+        Some(REVOCATION_ORIGIN),
+    );
+
+    // The host helper records every invocation. In blocking mode it announces
+    // its PID, then holds its response until the test releases it.
+    let pending_token = format!("{SECRET_MARKER}-revoked-pending-https");
+    let helper_directory = temporary.path().join("helper");
+    fs::create_dir(&helper_directory).expect("helper directory");
+    let invocations = helper_directory.join("invocations");
+    let block = helper_directory.join("block");
+    let started = helper_directory.join("started");
+    let release = helper_directory.join("release");
+    let completed = helper_directory.join("completed");
+    let helper = temporary.path().join("blocking-helper");
+    fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = get ] || exit 0\ncat >/dev/null\nd='{directory}'\nprintf '%s\\n' \"$$\" >> \"$d/invocations\"\nif [ -f \"$d/block\" ]; then\n  printf '%s' \"$$\" > \"$d/started.tmp\" && mv \"$d/started.tmp\" \"$d/started\"\n  i=0\n  while [ ! -f \"$d/release\" ]; do i=$((i + 1)); [ \"$i\" -le 1200 ] || exit 1; sleep 0.05; done\n  printf 'username=alice\\npassword=%s\\n' '{pending_token}'\n  : > \"$d/completed\"\n  exit 0\nfi\nprintf 'username=alice\\npassword=%s\\n' '{REVOCATION_CURRENT_TOKEN}'\n",
+            directory = helper_directory.display(),
+        ),
+    )
+    .expect("host helper");
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("helper mode");
+    fs::write(
+        workflow.home.join(".gitconfig"),
+        format!("[credential]\n\thelper = !{}\n", helper.display()),
+    )
+    .expect("host Git config");
+    let helper_invocations =
+        || fs::read_to_string(&invocations).map_or(0, |value| value.lines().count());
+    let checkout = workflow.checkout.clone();
+    let read_record = |name: &str| {
+        let path = checkout.join(name);
+        wait_for_path(&path, name);
+        fs::read_to_string(path).expect("phase record")
+    };
+    let current_lookup =
+        format!("{REVOCATION_LOOKUP} | grep -qx 'password={REVOCATION_CURRENT_TOKEN}'");
+    require_success(
+        &workflow
+            .ssh(&current_lookup, &agent.socket)
+            .finish(AGENT_PUBLIC_COMMAND_TIMEOUT),
+        "baseline host-helper HTTPS lookup",
+    );
+    assert_eq!(helper_invocations(), 1);
+
+    // One old client retains its session environment across every phase.
+    fs::write(&block, b"block").expect("blocking helper mode");
+    let old_script = format!(
+        "{REVOCATION_SHELL_PRELUDE} test -S \"$SSH_AUTH_SOCK\" || exit 20; \
+         record .revocation-old-socket \"$SSH_AUTH_SOCK\"; touch .revocation-ready; \
+         {REVOCATION_LOOKUP} > .revocation-pending-output 2>&1; record .revocation-pending-status \"$?\"; \
+         gate .revocation-go-sign; printf revocation > .revocation-message; rm -f .revocation-message.sig; \
+         ssh-keygen -Y sign -f .devcontainer/fixture-agent-key.pub -n cdenv .revocation-message >/dev/null 2>&1; \
+         record .revocation-sign-status \"$?\"; \
+         gate .revocation-go-retained; ssh-add -L >/dev/null 2>&1; record .revocation-retained-agent-status \"$?\"; \
+         {current_lookup}; record .revocation-retained-https-status \"$?\"; \
+         printf phases-complete"
+    );
+    let old = workflow.ssh(&old_script, &agent.socket);
+    wait_for_path(&checkout.join(".revocation-ready"), "old client readiness");
+
+    // Phase 1: deny the origin while the host helper demonstrably holds the lookup.
+    wait_for_path(&started, "pending host-helper lookup");
+    let helper_pid = fs::read_to_string(&started).expect("helper PID");
+    assert!(
+        !checkout.join(".revocation-pending-status").exists(),
+        "lookup completed before the helper was released"
+    );
+    require_success(
+        &workflow.invoke(
+            &[
+                "credentials",
+                "deny",
+                &workflow.workspace,
+                "git-https",
+                REVOCATION_ORIGIN,
+            ],
+            &agent.socket,
+        ),
+        "deny origin during pending lookup",
+    );
+    assert_ne!(
+        read_record(".revocation-pending-status"),
+        "0",
+        "revoked pending lookup returned a credential"
+    );
+    let pending_output = fs::read(checkout.join(".revocation-pending-output")).expect("output");
+    assert!(
+        !pending_output
+            .windows(b"password=".len())
+            .any(|value| value == b"password="),
+        "revoked pending lookup delivered a password"
+    );
+    // Dropping the revoked lookup kills the helper's owned process group, so
+    // releasing it afterward cannot produce a late response.
+    for _ in 0..200 {
+        if process_exited(helper_pid.trim()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        process_exited(helper_pid.trim()),
+        "revocation did not cancel the pending host helper"
+    );
+    fs::write(&release, b"release").expect("release helper");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!completed.exists(), "cancelled host helper completed");
+    assert!(!contains_bytes(&workflow.root, pending_token.as_bytes()));
+    // The SSH-agent capability is unaffected by an HTTPS origin revocation.
+    workflow.assert_identity(&agent.public_key, &agent.socket);
+
+    // Phase 2: restore HTTPS, then disable only SSH-agent during a held signature.
+    fs::remove_file(&block).expect("non-blocking helper mode");
+    require_success(
+        &workflow.invoke(
+            &[
+                "credentials",
+                "allow",
+                &workflow.workspace,
+                "git-https",
+                REVOCATION_ORIGIN,
+            ],
+            &agent.socket,
+        ),
+        "re-allow origin",
+    );
+    fs::write(&policy, "timeout").expect("timeout policy");
+    fs::write(checkout.join(".revocation-go-sign"), b"go").expect("start signing");
+    wait_for_path(&pending, "pending agent signature");
+    let start = Instant::now();
+    require_success(
+        &workflow
+            .spawn(
+                &["credentials", "disable", &workflow.workspace, "ssh-agent"],
+                &agent.socket,
+            )
+            .finish(AGENT_PUBLIC_COMMAND_TIMEOUT),
+        "selective SSH-agent revocation during pending signature",
+    );
+    assert_ne!(
+        read_record(".revocation-sign-status"),
+        "0",
+        "pending signature succeeded after revocation"
+    );
+    let prompt = cdenv_core::credential_broker::BROKER_OPERATION_TIMEOUT / 2;
+    assert!(
+        start.elapsed() < prompt,
+        "revocation did not promptly close the pending agent stream"
+    );
+    assert!(!checkout.join(".revocation-message.sig").exists());
+    wait_for_path_removal(&pending, "host closure of the revoked agent stream");
+    // A regression past this point could sign rather than hang.
+    fs::write(&policy, "allow").expect("allow policy");
+
+    // Phase 3: the old client's retained endpoint is dead; other work is not.
+    fs::write(checkout.join(".revocation-go-retained"), b"go").expect("retained checks");
+    let old_output = old.finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
+    require_success(&old_output, "old client survives selective revocation");
+    assert_eq!(old_output.stdout, b"phases-complete");
+    assert_ne!(
+        read_record(".revocation-retained-agent-status"),
+        "0",
+        "retained agent endpoint still served identities"
+    );
+    assert_eq!(
+        read_record(".revocation-retained-https-status"),
+        "0",
+        "SSH-agent revocation disturbed retained HTTPS access"
+    );
+    require_success(
+        &workflow
+            .ssh(
+                &format!(
+                    "test -z \"${{SSH_AUTH_SOCK+x}}\" && {current_lookup} && printf unrelated"
+                ),
+                &agent.socket,
+            )
+            .finish(AGENT_PUBLIC_COMMAND_TIMEOUT),
+        "unrelated new SSH session after selective revocation",
+    );
+
+    // Phase 4: supervisor loss and explicit recovery restore only persisted grants.
+    require_success(
+        &Command::new("kill")
+            .args(["-KILL", &workflow.supervisor_pid()])
+            .output()
+            .expect("kill supervisor"),
+        "controlled supervisor loss",
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    workflow.recover(&agent.socket);
+    let old_socket =
+        fs::read_to_string(checkout.join(".revocation-old-socket")).expect("retained socket path");
+    let invoked = helper_invocations();
+    let restarted = workflow
+        .ssh(
+            &format!(
+                "test -z \"${{SSH_AUTH_SOCK+x}}\" || exit 21; if SSH_AUTH_SOCK='{old_socket}' ssh-add -L >/dev/null 2>&1; then exit 22; fi; {current_lookup} || exit 23; printf restarted"
+            ),
+            &agent.socket,
+        )
+        .finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
+    require_success(&restarted, "recovery without revoked SSH-agent authority");
+    assert_eq!(restarted.stdout, b"restarted");
+    assert_eq!(helper_invocations(), invoked + 1);
+    let status = workflow.status(&agent.socket);
+    assert!(status["grants"]["sshAgent"].is_null());
+    assert_eq!(status["capabilities"]["ssh-agent"]["configured"], false);
+    assert_eq!(
+        status["grants"]["gitHttps"],
+        serde_json::json!([REVOCATION_ORIGIN])
+    );
+
+    // Phase 5: an unacknowledged revocation is durable but reports failure.
+    let retained = workflow.ssh(
+        &format!(
+            "{REVOCATION_SHELL_PRELUDE} touch .revocation-second-ready; gate .revocation-go-second; \
+             {REVOCATION_LOOKUP} > .revocation-second-output 2>&1; record .revocation-second-status \"$?\"; \
+             printf retained"
+        ),
+        &agent.socket,
+    );
+    wait_for_path(
+        &checkout.join(".revocation-second-ready"),
+        "retained HTTPS client readiness",
+    );
+    let stopped = StoppedProcess::stop(workflow.supervisor_pid());
+    let unconfirmed = workflow
+        .spawn(
+            &["credentials", "disable", &workflow.workspace],
+            &agent.socket,
+        )
+        .finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
+    assert!(
+        !unconfirmed.status.success(),
+        "unacknowledged revocation reported success"
+    );
+    assert!(
+        String::from_utf8_lossy(&unconfirmed.stderr)
+            .contains("permission revoked on disk, but live revocation is unconfirmed"),
+        "unexpected unconfirmed revocation guidance: {}",
+        String::from_utf8_lossy(&unconfirmed.stderr)
+    );
+    let status = workflow.status(&agent.socket);
+    assert!(status["grants"]["gitHttps"].is_null());
+    assert!(status["grants"]["sshAgent"].is_null());
+    assert_eq!(status["capabilities"]["git-https"]["configured"], false);
+    drop(stopped);
+    // Disable always reconciles the live generation, even when the durable
+    // grants are already revoked, so a retry can confirm live revocation.
+    let invoked = helper_invocations();
+    require_success(
+        &workflow
+            .spawn(
+                &["credentials", "disable", &workflow.workspace],
+                &agent.socket,
+            )
+            .finish(AGENT_PUBLIC_COMMAND_TIMEOUT),
+        "repeated disable confirms live revocation",
+    );
+    fs::write(checkout.join(".revocation-go-second"), b"go").expect("retained lookup");
+    let retained = retained.finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
+    require_success(&retained, "retained HTTPS client after full revocation");
+    assert_eq!(retained.stdout, b"retained");
+    assert_ne!(
+        read_record(".revocation-second-status"),
+        "0",
+        "retained client obtained a credential after confirmed revocation"
+    );
+    assert_eq!(
+        helper_invocations(),
+        invoked,
+        "revoked lookup reached the host helper"
+    );
+    let second_output = fs::read(checkout.join(".revocation-second-output")).expect("output");
+    assert!(
+        !second_output
+            .windows(b"password=".len())
+            .any(|value| value == b"password=")
+    );
+    assert!(!contains_bytes(&workflow.root, pending_token.as_bytes()));
+    assert!(!contains_marker(&workflow.root));
 }
 
 const ACTIVE_LIFECYCLE_SCRIPT: &str = "test -S \"$SSH_AUTH_SOCK\" || exit 20; trap 'printf stopped >> .active-stops; exit 0' TERM; printf x >> .active-starts; touch .active-ready; while :; do sleep 1; done";

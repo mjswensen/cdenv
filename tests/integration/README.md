@@ -39,8 +39,15 @@ timeout with recovery and concurrent-client preservation, concurrent SSH childre
 unconfirmed lifecycle launches, controlled runner-crash recovery with unrelated
 process preservation, generation-owned one-time progress and pending retries
 without prefix replay, controlled supervisor-loss recovery, and live
-revocation with old-session/new-child isolation through the
-packaged executable. It rejects an empty or partially skipped run. Its
+revocation with old-session/new-child isolation. A synchronized revocation test
+holds a host-helper lookup and a confirmation-pending signature with checkout
+markers, then denies the origin and disables SSH-agent mid-operation. It checks
+that no credential or signature is released, the helper is cancelled, the old
+client's retained endpoint is refused while other capabilities keep working,
+supervisor recovery restores no revoked grant and returns a denied origin to
+container-native Git configuration, and an unacknowledged revocation of a stopped
+supervisor exits nonzero until a repeated disable confirms it. All of this runs
+through the packaged executable. It rejects an empty or partially skipped run. Its
 `fixtures/credential-coverage.json` record distinguishes integrated evidence,
 component evidence, and requirements still blocked on authenticated TLS/macOS
 observations. Base-image pulls are limited to the fixture-declared Debian,

@@ -114,7 +114,21 @@ active generation that predates enrollment returns explicit `cdenv up` guidance.
 Disable/deny persist revocation first; an occupied lifetime lock, unknown control
 state, identity mismatch, or acknowledgement timeout returns
 revocation-unconfirmed and never selects or signals a PID. A retry cannot forget
-the durable revocation.
+the durable revocation. Rerunning disable reconciles the live generation again
+and reports success only after acknowledgement. Supervisor recovery re-reads only
+durable grants, and the container's managed HTTPS fragment is rebuilt when the
+bridge restarts, so revoked authority is not restored. Revocation cannot recall
+delivered credentials or identity metadata, completed signatures, or already
+authenticated connections.
+
+Credential lookups are a single request/response with no stream state or
+terminal frame; a bridge drops a late result for a retired id. Each side sends
+exactly one terminal per agent stream. The host terminal is `Error` for a
+rejected `AgentOpen` or `StreamClose` when the host closes the relay, including
+on revocation of an idle stream. The bridge terminal is `StreamClose` on local
+EOF, or `Cancel` on local failure or to acknowledge a host terminal. The host
+drains late `StreamData` for a host-closed stream until that acknowledgement
+arrives; terminals that cross in flight keep the transport alive.
 
 ## Current bounded surface
 

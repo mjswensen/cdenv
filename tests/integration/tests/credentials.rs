@@ -1881,6 +1881,18 @@ impl AgentWorkflow {
             .to_string()
     }
 
+    fn restart_supervisor(&self, automatic: &Path) {
+        require_success(
+            &Command::new("kill")
+                .args(["-KILL", &self.supervisor_pid()])
+                .output()
+                .expect("kill supervisor"),
+            "controlled supervisor loss",
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        self.recover(automatic);
+    }
+
     fn status(&self, automatic: &Path) -> serde_json::Value {
         let status = self
             .spawn(
@@ -2109,15 +2121,7 @@ fn packaged_revocation_suppresses_pending_operations_and_denies_old_clients() {
     );
 
     // Phase 4: supervisor loss and explicit recovery restore only persisted grants.
-    require_success(
-        &Command::new("kill")
-            .args(["-KILL", &workflow.supervisor_pid()])
-            .output()
-            .expect("kill supervisor"),
-        "controlled supervisor loss",
-    );
-    std::thread::sleep(Duration::from_millis(100));
-    workflow.recover(&agent.socket);
+    workflow.restart_supervisor(&agent.socket);
     let old_socket =
         fs::read_to_string(checkout.join(".revocation-old-socket")).expect("retained socket path");
     let invoked = helper_invocations();
@@ -2141,22 +2145,28 @@ fn packaged_revocation_suppresses_pending_operations_and_denies_old_clients() {
     );
 
     // Phase 5: an unacknowledged revocation is durable but reports failure.
+    // HTTPS stays granted, so its positive use after the retry proves the live
+    // transport survived and a broken transport cannot pass for revocation.
+    workflow.select(&socket, &agent.socket);
+    workflow.assert_identity(&agent.public_key, &agent.socket);
     let retained = workflow.ssh(
         &format!(
-            "{REVOCATION_SHELL_PRELUDE} touch .revocation-second-ready; gate .revocation-go-second; \
-             {REVOCATION_LOOKUP} > .revocation-second-output 2>&1; record .revocation-second-status \"$?\"; \
+            "{REVOCATION_SHELL_PRELUDE} test -S \"$SSH_AUTH_SOCK\" || exit 20; \
+             touch .revocation-second-ready; gate .revocation-go-second; \
+             ssh-add -L >/dev/null 2>&1; record .revocation-second-agent-status \"$?\"; \
+             {current_lookup}; record .revocation-second-https-status \"$?\"; \
              printf retained"
         ),
         &agent.socket,
     );
     wait_for_path(
         &checkout.join(".revocation-second-ready"),
-        "retained HTTPS client readiness",
+        "retained agent client readiness",
     );
     let stopped = StoppedProcess::stop(workflow.supervisor_pid());
     let unconfirmed = workflow
         .spawn(
-            &["credentials", "disable", &workflow.workspace],
+            &["credentials", "disable", &workflow.workspace, "ssh-agent"],
             &agent.socket,
         )
         .finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
@@ -2171,42 +2181,108 @@ fn packaged_revocation_suppresses_pending_operations_and_denies_old_clients() {
         String::from_utf8_lossy(&unconfirmed.stderr)
     );
     let status = workflow.status(&agent.socket);
-    assert!(status["grants"]["gitHttps"].is_null());
     assert!(status["grants"]["sshAgent"].is_null());
-    assert_eq!(status["capabilities"]["git-https"]["configured"], false);
+    assert_eq!(status["capabilities"]["ssh-agent"]["configured"], false);
+    assert_eq!(
+        status["grants"]["gitHttps"],
+        serde_json::json!([REVOCATION_ORIGIN])
+    );
     drop(stopped);
     // Disable always reconciles the live generation, even when the durable
     // grants are already revoked, so a retry can confirm live revocation.
-    let invoked = helper_invocations();
     require_success(
         &workflow
             .spawn(
-                &["credentials", "disable", &workflow.workspace],
+                &["credentials", "disable", &workflow.workspace, "ssh-agent"],
                 &agent.socket,
             )
             .finish(AGENT_PUBLIC_COMMAND_TIMEOUT),
         "repeated disable confirms live revocation",
     );
-    fs::write(checkout.join(".revocation-go-second"), b"go").expect("retained lookup");
+    fs::write(checkout.join(".revocation-go-second"), b"go").expect("retained checks");
     let retained = retained.finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
-    require_success(&retained, "retained HTTPS client after full revocation");
+    require_success(&retained, "retained client after confirmed revocation");
     assert_eq!(retained.stdout, b"retained");
     assert_ne!(
-        read_record(".revocation-second-status"),
+        read_record(".revocation-second-agent-status"),
         "0",
-        "retained client obtained a credential after confirmed revocation"
+        "retained agent endpoint served identities after confirmed revocation"
     );
+    assert_eq!(
+        read_record(".revocation-second-https-status"),
+        "0",
+        "retained HTTPS access failed after an unrelated revocation retry"
+    );
+    require_success(
+        &workflow
+            .ssh(
+                &format!("test -z \"${{SSH_AUTH_SOCK+x}}\" && {current_lookup}"),
+                &agent.socket,
+            )
+            .finish(AGENT_PUBLIC_COMMAND_TIMEOUT),
+        "live transport after confirmed revocation retry",
+    );
+
+    // Phase 6: a denied origin stays denied across supervisor loss and
+    // recovery. While the generation lives, its managed helper still routes the
+    // origin to the broker, which refuses it; the recovered bridge omits the
+    // origin, so the container's own Git configuration applies again.
+    let native_helper = checkout.join(".revocation-native-helper");
+    fs::write(
+        &native_helper,
+        "#!/bin/sh\n[ \"$1\" = get ] || exit 0\ncat >/dev/null\nprintf 'username=native\\npassword=native-container-token\\n'\n",
+    )
+    .expect("container-native helper");
+    fs::set_permissions(&native_helper, fs::Permissions::from_mode(0o755))
+        .expect("native helper mode");
+    require_success(
+        &workflow.invoke(
+            &[
+                "credentials",
+                "deny",
+                &workflow.workspace,
+                "git-https",
+                REVOCATION_ORIGIN,
+            ],
+            &agent.socket,
+        ),
+        "deny origin before supervisor loss",
+    );
+    let invoked = helper_invocations();
+    let denied_lookup = format!(
+        "if {REVOCATION_LOOKUP} > .revocation-denied-output 2>&1; then exit 31; fi; \
+         if grep -q '^password=' .revocation-denied-output; then exit 32; fi"
+    );
+    require_success(
+        &workflow
+            .ssh(&denied_lookup, &agent.socket)
+            .finish(AGENT_PUBLIC_COMMAND_TIMEOUT),
+        "live denied origin returns no credential",
+    );
+    workflow.restart_supervisor(&agent.socket);
+    let recovered = workflow
+        .ssh(
+            &format!(
+                "{denied_lookup}; \
+                 printf '[credential]\\n\\thelper = !%s/.revocation-native-helper\\n' \"$PWD\" > .revocation-native.gitconfig; \
+                 export GIT_CONFIG_GLOBAL=\"$PWD/.revocation-native.gitconfig\"; \
+                 {REVOCATION_LOOKUP} | grep -qx 'password=native-container-token' || exit 33; \
+                 printf recovered"
+            ),
+            &agent.socket,
+        )
+        .finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
+    require_success(&recovered, "denied origin after supervisor recovery");
+    assert_eq!(recovered.stdout, b"recovered");
     assert_eq!(
         helper_invocations(),
         invoked,
-        "revoked lookup reached the host helper"
+        "denied origin reached the host helper"
     );
-    let second_output = fs::read(checkout.join(".revocation-second-output")).expect("output");
-    assert!(
-        !second_output
-            .windows(b"password=".len())
-            .any(|value| value == b"password=")
-    );
+    let status = workflow.status(&agent.socket);
+    assert_eq!(status["grants"]["gitHttps"], serde_json::json!([]));
+    assert!(status["grants"]["sshAgent"].is_null());
+    assert_eq!(status["transport"], "healthy");
     assert!(!contains_bytes(&workflow.root, pending_token.as_bytes()));
     assert!(!contains_marker(&workflow.root));
 }

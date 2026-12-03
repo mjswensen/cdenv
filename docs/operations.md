@@ -296,13 +296,19 @@ values, sign, run login, migrate, or start/repair a broker.
 Disable without capabilities discards all current grants; selective disable
 discards only those capabilities, including their origins/selectors. Deny and
 disable persist revocation first, cancel affected pending results, and require
-the exact supervisor to acknowledge the durable revision. SSH streams for a
-revoked agent grant are closed without stopping unrelated capabilities,
-listeners, SSH sessions, jobs, or containers. Unknown/mismatched control state
-or acknowledgement timeout returns **revocation unconfirmed** without signalling
-any PID; retry retains the durable revocation. If the verified supervisor is
-absent, the lifetime lock and owned-resource checks must prove it stopped before
-success is reported.
+the exact supervisor to acknowledge the durable revision. A pending HTTPS lookup
+for a revoked origin returns no credential, and its host helper process group is
+killed, so a late helper answer is never released. Active and idle SSH-agent
+streams for a revoked grant are closed without stopping unrelated capabilities,
+listeners, SSH sessions, jobs, or containers. An old SSH session keeps its
+retained socket path, but new requests through it are refused at the host. A
+supervisor restart through `cdenv up` re-reads only the durable grants, so it
+cannot restore revoked authority. Unknown/mismatched control state or
+acknowledgement timeout returns nonzero **revocation unconfirmed** without
+signalling any PID; the durable revocation remains. Rerunning `disable` (or the
+same `deny`) reconciles the live generation again and reports success only after
+acknowledgement. If the verified supervisor is absent, the lifetime lock and
+owned-resource checks must prove it stopped before success is reported.
 
 ### Delegation and compatibility boundaries
 
@@ -329,7 +335,10 @@ other users, or Compose sidecars. A private mode-`0600` fragment outside the
 checkout is included by appending to (never replacing) existing `GIT_CONFIG_*`
 command-environment entries. For each exact granted origin it resets the effective
 helper chain, installs only the static cdenv helper, and enables
-`credential.useHttpPath`; ungranted origins retain all native behavior. Existing
+`credential.useHttpPath`; ungranted origins retain all native behavior. The
+fragment is written when the generation's credential bridge starts. An origin
+denied during that generation keeps the managed helper, which the host refuses,
+until the bridge next starts; it then reverts to native behavior. Existing
 system/global/local/include files remain unchanged. Removing the owned fragment
 and enrollment restores underlying behavior for later processes.
 
@@ -410,7 +419,12 @@ suite exercises credentials through
 create, foreground/detached hooks, postAttach, PTY/non-PTY and concurrent SSH
 children, down/up, rebuild, controlled
 supervisor-loss recovery, and live revocation that preserves an old SSH session
-while removing credential enrollment from a new child. The [ADR](adr/0002-opt-in-host-capabilities.md#current-bounded-surface)
+while removing credential enrollment from a new child. A synchronized revocation
+test also denies an origin during a held host-helper lookup, disables SSH-agent
+during a held signature, checks that an old client's retained endpoint is
+refused, and confirms that supervisor recovery restores no revoked grant and that
+an unacknowledged revocation exits nonzero until a retry confirms it; its CI
+matrix run is pending. The [ADR](adr/0002-opt-in-host-capabilities.md#current-bounded-surface)
 publishes parser and helper limits. The static helper bounds and validates `get`
 before opening the private socket; `store` and `erase` are successful no-ops and
 unknown operations fail closed.

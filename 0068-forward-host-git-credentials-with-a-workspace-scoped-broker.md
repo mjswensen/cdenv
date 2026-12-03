@@ -19,6 +19,7 @@ depends-on:
   - 89
   - 90
   - 91
+  - 92
 ---
 
 # Forward host Git credentials with a workspace-scoped broker
@@ -45,6 +46,7 @@ Issue 78 is retired as an oversized coordination issue. This issue remains the n
 | [89](0089-test-public-credential-backend-and-bridge-failure-classification.md) | Test public credential backend and bridge failure classification |
 | [90](0090-cover-missing-credential-secret-marker-surfaces.md) | Cover missing credential secret-marker surfaces |
 | [91](0091-record-macos-docker-desktop-credential-helper-and-agent-smoke.md) | Record macOS Docker Desktop credential helper and agent smoke |
+| [92](0092-apply-live-https-origin-allow-to-the-running-container-helper-configuration.md) | Apply live HTTPS origin allow to the running container helper configuration |
 
 Each successor has a finite acceptance boundary and owns the relevant test and documentation updates. Existing component and packaged coverage remains evidence for its actual scope; a new generic final-evidence task is not required. See [78](0078-gate-credential-workflows-security-and-cross-platform-release-compatibility.md) for delivered work and the archived planning/CI history.
 

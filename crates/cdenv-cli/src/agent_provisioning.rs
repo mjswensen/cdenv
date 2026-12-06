@@ -278,42 +278,15 @@ impl<E: AgentProvisioningEngine> AgentProvisioner<E> {
             });
         }
 
-        if let Err(error) = check_cancelled(cancellation, "identity") {
-            self.cleanup_stage(request.container, &staged_agent, &stage)
-                .await;
-            return Err(error);
-        }
-        let identity_command = vec![staged_agent.clone(), "identity".to_owned()];
-        let identity_output = match self
-            .engine
-            .execute(
-                ExecCommand {
-                    container: request.container,
-                    command: &identity_command,
-                    user: Some(request.remote_user),
-                    working_directory: None,
-                    environment: &[],
-                },
-                b"",
+        let identity = match self
+            .remote_identity(
+                request.container,
+                request.remote_user,
+                &staged_agent,
                 cancellation,
             )
             .await
         {
-            Ok(output) => output,
-            Err(source) => {
-                self.cleanup_stage(request.container, &staged_agent, &stage)
-                    .await;
-                return Err(AgentProvisioningError::Transport {
-                    operation: "selected-user identity",
-                    source,
-                });
-            }
-        };
-        let identity: RemoteAgentIdentity = match parse_machine("identity", &identity_output)
-            .and_then(|identity| {
-                validate_identity(&identity)?;
-                Ok(identity)
-            }) {
             Ok(identity) => identity,
             Err(error) => {
                 self.cleanup_stage(request.container, &staged_agent, &stage)
@@ -421,6 +394,37 @@ impl<E: AgentProvisioningEngine> AgentProvisioner<E> {
             build_id: request.expected.build_id().clone(),
             protocol_version: request.expected.protocol_version(),
         })
+    }
+
+    pub(crate) async fn remote_identity(
+        &self,
+        container: &ContainerId,
+        remote_user: &str,
+        agent: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<RemoteAgentIdentity, AgentProvisioningError> {
+        check_cancelled(cancellation, "identity")?;
+        let output = self
+            .engine
+            .execute(
+                ExecCommand {
+                    container,
+                    command: &[agent.to_owned(), "identity".to_owned()],
+                    user: Some(remote_user),
+                    working_directory: None,
+                    environment: &[],
+                },
+                b"",
+                cancellation,
+            )
+            .await
+            .map_err(|source| AgentProvisioningError::Transport {
+                operation: "selected-user identity",
+                source,
+            })?;
+        let identity = parse_machine("identity", &output)?;
+        validate_identity(&identity)?;
+        Ok(identity)
     }
 
     async fn cleanup_stage(&self, container: &ContainerId, agent: &str, stage: &str) {

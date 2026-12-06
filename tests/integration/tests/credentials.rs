@@ -1402,28 +1402,32 @@ grep -q 'Host key verification failed' .credential-git-ssh/rejected
 struct BoundedChild(Option<Child>);
 
 impl BoundedChild {
-    fn finish(mut self, limit: Duration) -> Output {
+    fn finish(self, limit: Duration) -> Output {
+        self.try_finish(limit)
+            .unwrap_or_else(|| panic!("public command exceeded {limit:?}"))
+    }
+
+    fn try_finish(mut self, limit: Duration) -> Option<Output> {
         let deadline = Instant::now() + limit;
         loop {
             if self
                 .0
-                .as_mut()
-                .expect("child")
+                .as_mut()?
                 .try_wait()
                 .expect("inspect public command")
                 .is_some()
             {
-                return self
-                    .0
-                    .take()
-                    .expect("child")
-                    .wait_with_output()
-                    .expect("public command output");
+                return Some(
+                    self.0
+                        .take()
+                        .expect("child")
+                        .wait_with_output()
+                        .expect("public command output"),
+                );
             }
-            assert!(
-                Instant::now() < deadline,
-                "public command exceeded {limit:?}"
-            );
+            if Instant::now() >= deadline {
+                return None;
+            }
             std::thread::sleep(Duration::from_millis(25));
         }
     }
@@ -1448,7 +1452,7 @@ struct AgentWorkflow {
 
 impl AgentWorkflow {
     fn create(directory: &Path, key: &Path, selected: &Path, automatic: &Path) -> Self {
-        Self::build(directory, key, selected, automatic, None, true)
+        Self::build(directory, key, selected, automatic, None, |_| {})
     }
 
     /// A workspace that will outlive revocation of its SSH-agent grant. Its
@@ -1462,7 +1466,20 @@ impl AgentWorkflow {
         automatic: &Path,
         origin: &str,
     ) -> Self {
-        Self::build(directory, key, selected, automatic, Some(origin), false)
+        Self::build(
+            directory,
+            key,
+            selected,
+            automatic,
+            Some(origin),
+            |config| {
+                config["postAttachCommand"] = serde_json::json!([
+                    "/bin/sh",
+                    "-c",
+                    "printf post-attach > .credential-post-attach"
+                ]);
+            },
+        )
     }
 
     fn build(
@@ -1471,7 +1488,7 @@ impl AgentWorkflow {
         selected: &Path,
         automatic: &Path,
         origin: Option<&str>,
-        post_attach_requires_agent: bool,
+        configure: impl FnOnce(&mut serde_json::Value),
     ) -> Self {
         let binary = PathBuf::from(
             std::env::var_os("CDENV_CREDENTIAL_TEST_BINARY")
@@ -1491,13 +1508,7 @@ impl AgentWorkflow {
         let mut config: serde_json::Value =
             serde_json::from_slice(&fs::read(&config_path).expect("config")).expect("config JSON");
         config["containerEnv"] = serde_json::json!({"SSH_AUTH_SOCK": automatic});
-        if !post_attach_requires_agent {
-            config["postAttachCommand"] = serde_json::json!([
-                "/bin/sh",
-                "-c",
-                "printf post-attach > .credential-post-attach"
-            ]);
-        }
+        configure(&mut config);
         fs::write(
             &config_path,
             serde_json::to_vec(&config).expect("config JSON"),
@@ -1650,8 +1661,209 @@ impl AgentWorkflow {
 
 impl Drop for AgentWorkflow {
     fn drop(&mut self) {
-        let _ = self.invoke(&["down", &self.workspace], Path::new("/nonexistent-agent"));
+        let _ = self
+            .spawn(&["down", &self.workspace], Path::new("/nonexistent-agent"))
+            .try_finish(Duration::from_mins(2));
     }
+}
+
+struct RollbackResources(String);
+
+impl RollbackResources {
+    fn spawn_docker(arguments: &[&str]) -> BoundedChild {
+        BoundedChild(
+            Command::new("docker")
+                .args(arguments)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .ok(),
+        )
+    }
+
+    fn docker(arguments: &[&str]) -> Output {
+        Self::spawn_docker(arguments).finish(AGENT_PUBLIC_COMMAND_TIMEOUT)
+    }
+
+    fn workspace_containers(&self) -> BoundedChild {
+        Self::spawn_docker(&[
+            "ps",
+            "-aq",
+            "--no-trunc",
+            "--filter",
+            &format!("volume={}", self.0),
+        ])
+    }
+}
+
+impl Drop for RollbackResources {
+    fn drop(&mut self) {
+        let cleanup_timeout = Duration::from_secs(10);
+        if let Some(containers) = self.workspace_containers().try_finish(cleanup_timeout)
+            && containers.status.success()
+        {
+            for id in String::from_utf8_lossy(&containers.stdout).lines() {
+                let _ = Self::spawn_docker(&["rm", "-f", id]).try_finish(cleanup_timeout);
+            }
+        }
+        let _ = Self::spawn_docker(&["rm", "-f", &self.0]).try_finish(cleanup_timeout);
+        let _ = Self::spawn_docker(&["volume", "rm", &self.0]).try_finish(cleanup_timeout);
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the rollback assertions in transaction order"
+)]
+fn packaged_failed_rebuild_revokes_candidate_and_restores_old_credentials() {
+    let shared = std::env::var_os("CDENV_INTEGRATION_SHARED_TMP")
+        .map_or_else(std::env::temp_dir, PathBuf::from);
+    let temporary = tempfile::tempdir_in(shared).expect("rollback fixture directory");
+    let agent = Agent::start(temporary.path());
+    let resources = RollbackResources(unique_name("credential-rollback"));
+    let docker = RollbackResources::docker;
+    let workflow = AgentWorkflow::build(
+        temporary.path(),
+        &agent.public_key,
+        &agent.socket,
+        &agent.socket,
+        None,
+        |config| {
+            config["mounts"] = serde_json::json!([format!(
+                "source={},target=/rollback-data,type=volume",
+                resources.0
+            )]);
+            config["onCreateCommand"] = serde_json::json!([
+                "/bin/sh",
+                "-ec",
+                r#"
+key=.devcontainer/fixture-agent-key.pub
+timeout 10 ssh-add -T "$key"
+if [ -f .rollback-fail ]; then
+    test "$(cat /rollback-data/data)" = volume-data
+    old=$(cat .rollback-old-socket)
+    test "$SSH_AUTH_SOCK" != "$old"
+    rc=0
+    SSH_AUTH_SOCK="$old" timeout 10 ssh-add -T "$key" || rc=$?
+    test "$rc" = 2
+    printf '%s\n' "$SSH_AUTH_SOCK" > .rollback-candidate-socket
+    exit 42
+fi
+printf '%s\n' "$SSH_AUTH_SOCK" > .rollback-old-socket
+printf volume-data > /rollback-data/data
+"#
+            ]);
+        },
+    );
+    let containers = resources
+        .workspace_containers()
+        .finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
+    require_success(&containers, "find original container");
+    let original = String::from_utf8(containers.stdout).expect("original container ID");
+    assert_eq!(original.lines().count(), 1);
+    let original = original.trim();
+    let state_path = workflow
+        .root
+        .join("workspaces")
+        .join(&workflow.workspace)
+        .join("state.json");
+    let state = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(&state_path).expect("workspace state"))
+            .expect("state JSON")
+    };
+    let before = state();
+    assert_eq!(before["active"]["containerId"], original);
+    workflow.assert_identity(&agent.public_key, &agent.socket);
+    require_success(
+        &docker(&[
+            "run",
+            "-d",
+            "--name",
+            &resources.0,
+            "buildpack-deps:trixie",
+            "sleep",
+            "infinity",
+        ]),
+        "start unrelated container",
+    );
+    let unrelated = || {
+        docker(&[
+            "inspect",
+            "--format",
+            "{{.Id}} {{.State.Running}} {{.State.StartedAt}}",
+            &resources.0,
+        ])
+    };
+    let unrelated_before = unrelated();
+    require_success(
+        &unrelated_before,
+        "inspect unrelated container before rebuild",
+    );
+    fs::write(workflow.checkout.join(".rollback-dirty"), b"checkout-data").expect("dirty checkout");
+    fs::write(workflow.checkout.join(".rollback-fail"), b"").expect("arm candidate hook failure");
+
+    let rebuild = workflow.invoke(&["rebuild", &workflow.workspace], &agent.socket);
+    let error = String::from_utf8_lossy(&rebuild.stderr);
+    assert!(
+        !rebuild.status.success(),
+        "rebuild must report the hook failure"
+    );
+    let candidate = fs::read_to_string(workflow.checkout.join(".rollback-candidate-socket"))
+        .unwrap_or_else(|err| {
+            panic!("candidate never signed and rejected the old endpoint: {err}; {error}")
+        });
+    assert!(
+        error.contains("replacement failed during BackupRenamed"),
+        "{error}"
+    );
+    let after = state();
+    assert_eq!(after["operation"]["kind"], "idle", "{after}");
+    assert_eq!(
+        after["active"]["generation"],
+        before["active"]["generation"]
+    );
+    assert_eq!(after["active"]["containerId"], original);
+    let containers = resources
+        .workspace_containers()
+        .finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
+    require_success(&containers, "find retained containers");
+    assert_eq!(String::from_utf8_lossy(&containers.stdout).trim(), original);
+
+    // Probe before a public SSH attach can recreate a missing supervisor.
+    let old =
+        fs::read_to_string(workflow.checkout.join(".rollback-old-socket")).expect("old socket");
+    require_success(
+        &docker(&[
+            "exec",
+            "-w",
+            "/workspaces/credential-release-gate",
+            "-e",
+            &format!("SSH_AUTH_SOCK={}", old.trim()),
+            "-e",
+            &format!("CANDIDATE_SOCKET={}", candidate.trim()),
+            original,
+            "/bin/sh",
+            "-ec",
+            r#"
+key=.devcontainer/fixture-agent-key.pub
+timeout 10 ssh-add -T "$key"
+rc=0
+SSH_AUTH_SOCK="$CANDIDATE_SOCKET" timeout 10 ssh-add -T "$key" || rc=$?
+test "$rc" = 2
+test "$(cat /rollback-data/data)" = volume-data
+test "$(cat .rollback-dirty)" = checkout-data
+"#,
+        ]),
+        "verify restored credentials, candidate denial, named-volume data and dirty checkout",
+    );
+    let unrelated_after = unrelated();
+    require_success(
+        &unrelated_after,
+        "inspect unrelated container after rebuild",
+    );
+    assert_eq!(unrelated_after.stdout, unrelated_before.stdout);
 }
 
 #[test]

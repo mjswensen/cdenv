@@ -5,7 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use cdenv_core::{
     ContainerId, ForegroundOperation, ForwardingEndpoint, ForwardingEndpointAssignment,
@@ -1113,11 +1113,9 @@ async fn reconcile_forwarding(
     }
     let state = match start_forwarding_supervisor(
         root,
-        workspace,
-        installation,
-        facts,
-        provisioned,
-        &host_build,
+        &claim,
+        &facts.container,
+        &provisioned.agent_path,
         desired.requested(),
         credential_lease,
     )
@@ -1128,11 +1126,9 @@ async fn reconcile_forwarding(
             if let Some(rollback) = rollback {
                 let _ = start_forwarding_supervisor(
                     root,
-                    workspace,
-                    installation,
-                    facts,
-                    provisioned,
-                    &host_build,
+                    &claim,
+                    &facts.container,
+                    &provisioned.agent_path,
                     &rollback,
                     credential_lease,
                 )
@@ -1144,22 +1140,16 @@ async fn reconcile_forwarding(
     active_forwarding(&desired, &host_build, &state)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the detached supervisor receives each verified identity explicitly"
-)]
 async fn start_forwarding_supervisor(
     root: &CdenvRoot,
-    workspace: &WorkspaceName,
-    installation: &cdenv_core::InstallationId,
-    facts: &EnvironmentFacts,
-    provisioned: &crate::AgentProvisioningFacts,
-    host_build: &cdenv_core::AgentBuildId,
+    claim: &SupervisorClaim<'_>,
+    container: &ContainerId,
+    agent_path: &str,
     requested: &[DeclaredForward],
     credential_lease: Option<&crate::SupervisorCredentialLease>,
 ) -> Result<crate::SupervisorState, WorkflowMessage> {
     let endpoint = DockerEndpoint::resolve(&ProcessDockerEnvironment).map_err(message)?;
-    let paths = root.workspace(workspace);
+    let paths = root.workspace(claim.workspace);
     let forwards = requested
         .iter()
         .map(|forward| SupervisorForward {
@@ -1170,14 +1160,14 @@ async fn start_forwarding_supervisor(
         })
         .collect();
     let manifest = SupervisorManifest::new(
-        installation.clone(),
-        workspace.clone(),
-        facts.generation,
-        host_build.clone(),
-        provisioned.build_id.clone(),
-        provisioned.protocol_version,
-        facts.container.clone(),
-        provisioned.agent_path.clone(),
+        claim.installation.clone(),
+        claim.workspace.clone(),
+        claim.generation,
+        claim.host_build_id.clone(),
+        claim.agent_build_id.clone(),
+        claim.agent_protocol,
+        container.clone(),
+        agent_path.to_owned(),
         endpoint.socket_path().to_path_buf(),
         paths.supervisor_socket(),
         paths.supervisor_state_file(),
@@ -2342,6 +2332,8 @@ struct ProductionImageRebuild<'a> {
     engine: BollardAdapter,
     docker: crate::DockerCliAdapter,
     forwarding: ScopedForwardingSupervisor,
+    // Rollback owns the exact container as soon as Docker starts it, even if readiness fails.
+    candidate: OnceLock<EnvironmentFacts>,
 }
 
 impl ProductionImageRebuild<'_> {
@@ -2362,25 +2354,107 @@ impl ProductionImageRebuild<'_> {
         &self,
         previous: &ActiveGeneration,
     ) -> Result<(), WorkflowMessage> {
-        if previous.forwarding().requested().is_empty() {
+        if previous.forwarding().requested().is_empty()
+            && previous.forwarding().supervisor_build_id().is_none()
+        {
             return Ok(());
         }
-        let facts = EnvironmentFacts {
-            container: previous.container_id().clone(),
-            image: ImageId::parse(previous.image_id()).map_err(message)?,
-            architecture: previous.provisioned().container_architecture(),
-            generation: previous.generation(),
-        };
-        start_forwarding_supervisor_from_provisioned(
+        let provisioned = previous.provisioned();
+        let identity =
+            AgentProvisioner::new(self.engine.clone(), AgentArtifactProvider::embedded())
+                .remote_identity(
+                    previous.container_id(),
+                    provisioned.remote_user(),
+                    provisioned.agent_path(),
+                    &CancellationToken::default(),
+                )
+                .await
+                .map_err(message)?;
+        let state = load_workspace_state(&self.root.workspace(self.workspace).state_file())
+            .map_err(message)?
+            .into_state();
+        let credential_lease = crate::credentials::credential_supervisor_lease(
             self.root,
-            self.workspace,
-            &self.installation,
-            &facts,
-            previous.provisioned(),
+            &state,
+            cdenv_core::credential_broker::CredentialUserIdentity {
+                uid: identity.uid,
+                gid: identity.gid,
+            },
+            Path::new(&identity.home),
+            previous.generation(),
+        )
+        .map_err(message)?;
+        if previous.forwarding().requested().is_empty() && credential_lease.is_none() {
+            return Ok(());
+        }
+        let host_build = AgentArtifactProvider::embedded_identity().map_err(message)?;
+        let claim = SupervisorClaim {
+            installation: &self.installation,
+            workspace: self.workspace,
+            generation: previous.generation(),
+            host_build_id: &host_build,
+            agent_build_id: provisioned.agent_build_id(),
+            agent_protocol: provisioned.protocol_version(),
+        };
+        start_forwarding_supervisor(
+            self.root,
+            &claim,
+            previous.container_id(),
+            provisioned.agent_path(),
             previous.forwarding().requested(),
+            credential_lease.as_ref(),
         )
         .await
         .map(|_| ())
+    }
+
+    async fn remove_candidate(
+        &self,
+        container: &ContainerId,
+        image: &ImageId,
+        generation: GenerationId,
+        agent_build: &cdenv_core::AgentBuildId,
+        agent_protocol: ProtocolVersion,
+    ) -> Result<(), WorkflowMessage> {
+        let name = format!("cdenv-{}-{generation}", self.workspace);
+        let expected = crate::ContainerExpectation {
+            id: container,
+            name: &name,
+            image_id: image,
+            installation: &self.installation,
+            workspace: self.workspace,
+            generation,
+            profile: &self.profile,
+            project: None,
+            service: None,
+            running: None,
+        };
+        let supervisor = self
+            .forwarding
+            .stop_generation(self.workspace, generation, agent_build, agent_protocol)
+            .await;
+        let inspection = self
+            .engine
+            .inspect_container(container)
+            .await
+            .map_err(message)?;
+        crate::bollard::verify_container(&inspection, expected).map_err(message)?;
+        if inspection.running {
+            self.engine
+                .stop(container, crate::CONTAINER_STOP_GRACE)
+                .await
+                .map_err(message)?;
+        }
+        self.engine
+            .cleanup_container(expected)
+            .await
+            .map_err(message)?;
+        match supervisor.map_err(message)? {
+            crate::ForwardingStopOutcome::Stopped | crate::ForwardingStopOutcome::Missing => Ok(()),
+            crate::ForwardingStopOutcome::Degraded => {
+                Err(message("candidate supervisor could not be stopped safely"))
+            }
+        }
     }
 }
 
@@ -2632,6 +2706,14 @@ impl RebuildEnvironment<ProductionPlan> for ProductionImageRebuild<'_> {
             )
             .await
             .map_err(message)?;
+        self.candidate
+            .set(EnvironmentFacts {
+                container: facts.container.clone(),
+                image: facts.image.clone(),
+                architecture: facts.architecture,
+                generation: facts.generation,
+            })
+            .map_err(|_| message("rebuild already created a candidate"))?;
         let environment = ProductionEnvironment {
             root: self.root,
             workspace: self.workspace,
@@ -2694,58 +2776,25 @@ impl RebuildEnvironment<ProductionPlan> for ProductionImageRebuild<'_> {
         .map_err(message)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "candidate cleanup and exact old-primary restoration remain auditable together"
-    )]
     async fn rollback(
         &self,
         request: RebuildRollbackRequest<'_, Self::Build>,
     ) -> Result<(), Self::Error> {
         let mut failures = Vec::new();
-        if let Some(candidate) = request.candidate {
-            match self.forwarding.stop(self.workspace, Some(candidate)).await {
-                Ok(
-                    crate::ForwardingStopOutcome::Stopped | crate::ForwardingStopOutcome::Missing,
-                ) => {}
-                Ok(crate::ForwardingStopOutcome::Degraded) => failures.push(
-                    "candidate forwarding state was degraded and could not be stopped safely"
-                        .to_owned(),
-                ),
-                Err(error) => failures.push(error.to_string()),
-            }
-            let name = format!("cdenv-{}-{}", self.workspace, candidate.generation());
-            let image = ImageId::parse(candidate.image_id()).map_err(message)?;
-            if let Ok(inspection) = self
-                .engine
-                .inspect_container(candidate.container_id())
+        if let Some(candidate) = self.candidate.get() {
+            let agent_build = AgentArtifactProvider::embedded_identity().map_err(message)?;
+            let agent_protocol = ProtocolVersion::new(1).map_err(message)?;
+            if let Err(error) = self
+                .remove_candidate(
+                    &candidate.container,
+                    &candidate.image,
+                    candidate.generation,
+                    &agent_build,
+                    agent_protocol,
+                )
                 .await
             {
-                let expected = crate::ContainerExpectation {
-                    id: candidate.container_id(),
-                    name: &name,
-                    image_id: &image,
-                    installation: &self.installation,
-                    workspace: self.workspace,
-                    generation: candidate.generation(),
-                    profile: &self.profile,
-                    project: None,
-                    service: None,
-                    running: None,
-                };
-                if crate::bollard::verify_container(&inspection, expected).is_ok() {
-                    if inspection.running
-                        && let Err(error) = self
-                            .engine
-                            .stop(candidate.container_id(), crate::CONTAINER_STOP_GRACE)
-                            .await
-                    {
-                        failures.push(error.to_string());
-                    }
-                    if let Err(error) = self.engine.cleanup_container(expected).await {
-                        failures.push(error.to_string());
-                    }
-                }
+                failures.push(error.to_string());
             }
         }
         if request.build.generated
@@ -2854,45 +2903,6 @@ impl RebuildEnvironment<ProductionPlan> for ProductionImageRebuild<'_> {
     }
 }
 
-async fn start_forwarding_supervisor_from_provisioned(
-    root: &CdenvRoot,
-    workspace: &WorkspaceName,
-    installation: &cdenv_core::InstallationId,
-    facts: &EnvironmentFacts,
-    provisioned: &ProvisionedState,
-    requested: &[DeclaredForward],
-) -> Result<crate::SupervisorState, WorkflowMessage> {
-    let endpoint = DockerEndpoint::resolve(&ProcessDockerEnvironment).map_err(message)?;
-    let paths = root.workspace(workspace);
-    let host_build = AgentArtifactProvider::embedded_identity().map_err(message)?;
-    let forwards = requested
-        .iter()
-        .map(|forward| SupervisorForward {
-            requested_port: forward.requested().port().get(),
-            require_local_port: forward.require_local_port(),
-            target_host: forward.target_host().to_owned(),
-            target_port: forward.target_port().get(),
-        })
-        .collect();
-    let manifest = SupervisorManifest::new(
-        installation.clone(),
-        workspace.clone(),
-        facts.generation,
-        host_build,
-        provisioned.agent_build_id().clone(),
-        provisioned.protocol_version(),
-        facts.container.clone(),
-        provisioned.agent_path().to_owned(),
-        endpoint.socket_path().to_path_buf(),
-        paths.supervisor_socket(),
-        paths.supervisor_state_file(),
-        paths.supervisor_lifetime_lock(),
-        forwards,
-    )
-    .map_err(message)?;
-    start_detached_supervisor(&manifest).await.map_err(message)
-}
-
 /// Replaces a production workspace with a newly planned generation.
 ///
 /// Planning and frozen-input validation complete before the old generation is stopped. Image
@@ -2949,6 +2959,7 @@ pub fn rebuild_production(
             root.temp_dir(),
         ),
         forwarding: ScopedForwardingSupervisor::new(root.clone(), installation, host_build),
+        candidate: OnceLock::new(),
     };
     let completed_at = crate::create::current_timestamp()
         .map_err(|error| ProductionWorkflowError::Workflow(error.to_string()))?;

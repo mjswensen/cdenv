@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::future::Future;
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 use cdenv_core::{
     AgentBuildId, ForwardingEndpoint, ForwardingEndpointAssignment, InstallationId, TcpPort,
@@ -10,10 +11,12 @@ use cdenv_core::{
 use cdenv_devcontainer::{ForwardRequest, ForwardTargetHost, PortPlan, PortProtocol};
 use thiserror::Error;
 
+use crate::forwarding::SUPERVISOR_CONTROL_TIMEOUT;
 use crate::{
     ActiveForwarding, CdenvRoot, DeclaredForward, ForwardProtocol, ForwardingStopOutcome,
-    ForwardingSupervisorError, ForwardingSupervisorStop, ManagedPathState, SupervisorClaim,
-    inspect_supervisor_runtime, load_supervisor_state, stop_supervisor, supervisor_control_token,
+    ForwardingSupervisorError, ForwardingSupervisorStop, LockBehavior, LockError, LockGuard,
+    LockMode, ManagedPathState, SupervisorClaim, inspect_supervisor_runtime, load_supervisor_state,
+    stop_supervisor, supervisor_control_token,
 };
 
 /// Lowest non-privileged TCP port on supported Unix hosts.
@@ -278,19 +281,14 @@ impl ScopedForwardingSupervisor {
             host_build_id,
         }
     }
-}
 
-impl ForwardingSupervisorStop for ScopedForwardingSupervisor {
-    type Error = ForwardingSupervisorError;
-
-    async fn stop(
+    pub(crate) async fn stop_generation(
         &self,
         workspace: &cdenv_core::WorkspaceName,
-        active: Option<&crate::ActiveGeneration>,
-    ) -> Result<ForwardingStopOutcome, Self::Error> {
-        let Some(active) = active else {
-            return Ok(ForwardingStopOutcome::Missing);
-        };
+        generation: cdenv_core::GenerationId,
+        agent_build_id: &AgentBuildId,
+        agent_protocol: cdenv_core::ProtocolVersion,
+    ) -> Result<ForwardingStopOutcome, ForwardingSupervisorError> {
         let paths = self.root.workspace(workspace);
         let inspection = inspect_supervisor_runtime(paths);
         if matches!(
@@ -309,23 +307,22 @@ impl ForwardingSupervisorStop for ScopedForwardingSupervisor {
         let Ok(state) = load_supervisor_state(&paths.supervisor_state_file()) else {
             return Ok(ForwardingStopOutcome::Degraded);
         };
-        let provisioned = active.provisioned();
         if state.installation != self.installation
             || state.workspace != *workspace
-            || state.generation != active.generation()
+            || state.generation != generation
             || state.host_build_id != self.host_build_id
-            || state.agent_build_id != *provisioned.agent_build_id()
-            || state.agent_protocol != provisioned.protocol_version()
+            || state.agent_build_id != *agent_build_id
+            || state.agent_protocol != agent_protocol
         {
             return Ok(ForwardingStopOutcome::Degraded);
         }
         let claim = SupervisorClaim {
             installation: &self.installation,
             workspace,
-            generation: active.generation(),
+            generation,
             host_build_id: &self.host_build_id,
-            agent_build_id: provisioned.agent_build_id(),
-            agent_protocol: provisioned.protocol_version(),
+            agent_build_id,
+            agent_protocol,
         };
         stop_supervisor(
             &paths.supervisor_socket(),
@@ -333,7 +330,48 @@ impl ForwardingSupervisorStop for ScopedForwardingSupervisor {
             &claim,
         )
         .await?;
+        // The acknowledgement precedes transport and runtime-file cleanup. A replacement
+        // supervisor must not publish its state until the previous one releases ownership.
+        let lock = paths.supervisor_lifetime_lock();
+        tokio::time::timeout(SUPERVISOR_CONTROL_TIMEOUT, async {
+            loop {
+                match LockGuard::acquire(&lock, LockMode::Exclusive, LockBehavior::FailFast) {
+                    Ok(_) => return Ok(()),
+                    Err(LockError::Contended { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => {
+                        return Err(ForwardingSupervisorError::Runtime(error.to_string()));
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            ForwardingSupervisorError::Runtime("supervisor shutdown timed out".to_owned())
+        })??;
         Ok(ForwardingStopOutcome::Stopped)
+    }
+}
+
+impl ForwardingSupervisorStop for ScopedForwardingSupervisor {
+    type Error = ForwardingSupervisorError;
+
+    async fn stop(
+        &self,
+        workspace: &cdenv_core::WorkspaceName,
+        active: Option<&crate::ActiveGeneration>,
+    ) -> Result<ForwardingStopOutcome, Self::Error> {
+        let Some(active) = active else {
+            return Ok(ForwardingStopOutcome::Missing);
+        };
+        self.stop_generation(
+            workspace,
+            active.generation(),
+            active.provisioned().agent_build_id(),
+            active.provisioned().protocol_version(),
+        )
+        .await
     }
 }
 

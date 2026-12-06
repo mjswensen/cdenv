@@ -1046,13 +1046,18 @@ async fn handle_control(
     state: &SupervisorState,
     credential_backend: Option<&Arc<LiveCredentialBackend>>,
 ) -> Result<bool, ForwardingSupervisorError> {
+    // Per-connection I/O failures end only that connection. A client that times
+    // out or is interrupted (for example while this process was stopped) must
+    // not take down forwarding and credential transport for the workspace.
     let mut reader = BufReader::new(stream);
     let mut bytes = Vec::new();
-    let read = (&mut reader)
+    let Ok(read) = (&mut reader)
         .take(MAXIMUM_CONTROL_MESSAGE_BYTES + 1)
         .read_until(b'\n', &mut bytes)
         .await
-        .map_err(|error| ForwardingSupervisorError::Control(error.to_string()))?;
+    else {
+        return Ok(false);
+    };
     let parsed = if read as u64 > MAXIMUM_CONTROL_MESSAGE_BYTES || !bytes.ends_with(b"\n") {
         None
     } else {
@@ -1103,11 +1108,10 @@ async fn handle_control(
     let mut encoded = serde_json::to_vec(&response)
         .map_err(|error| ForwardingSupervisorError::Control(error.to_string()))?;
     encoded.push(b'\n');
-    reader
-        .get_mut()
-        .write_all(&encoded)
-        .await
-        .map_err(|error| ForwardingSupervisorError::Control(error.to_string()))?;
+    // The command has already taken effect; an undeliverable reply leaves the
+    // client to report an unconfirmed result, and an authenticated down is
+    // still honoured.
+    let _ = reader.get_mut().write_all(&encoded).await;
     Ok(down)
 }
 
@@ -1814,6 +1818,78 @@ mod tests {
             .await
             .expect("status after reconcile");
         assert_eq!(after.listeners, before.listeners);
+        stop_supervisor(&socket, &token, &claim)
+            .await
+            .expect("authenticated down");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("supervisor shutdown deadline")
+            .expect("supervisor task")
+            .expect("clean exit");
+    }
+
+    #[tokio::test]
+    async fn control_clients_that_disconnect_before_the_reply_do_not_stop_the_supervisor() {
+        // macOS TMPDIR is long enough to exceed sun_path even for test sockets.
+        let parent = fs::canonicalize("/tmp").expect("canonical temporary root");
+        let temporary = tempfile::tempdir_in(parent).expect("private temporary directory");
+        let workspace_root = temporary.path().join("workspaces/workspace");
+        fs::create_dir_all(&workspace_root).expect("workspace root");
+        let runtime = workspace_root.join("runtime");
+        ensure_private_directory(&runtime).expect("private runtime");
+        let manifest = manifest(temporary.path());
+        let _docker = std::os::unix::net::UnixListener::bind(&manifest.docker_socket)
+            .expect("fake Docker socket");
+        ensure_lock_file(&manifest.lifetime_lock).expect("lifetime lock");
+        let claim_identity = manifest.clone();
+        let claim = claim_from_manifest(&claim_identity);
+        let socket = manifest.control_socket.clone();
+        let token = manifest.token.clone();
+        let task = tokio::spawn(run_supervisor(manifest));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert!(!task.is_finished(), "supervisor exited before readiness");
+                if supervisor_status(&socket, &token, &claim).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("supervisor readiness deadline");
+
+        // A client that timed out (for example while the supervisor was
+        // stopped) leaves a queued request whose reply cannot be delivered.
+        // Blocking std I/O queues both connections before the supervisor task
+        // runs again, so the reply write deterministically hits a closed peer.
+        let mut request = serde_json::to_vec(&ControlRequest {
+            command: ControlCommand::Status,
+            installation: claim.installation.clone(),
+            workspace: claim.workspace.clone(),
+            generation: claim.generation,
+            host_build_id: claim.host_build_id.clone(),
+            agent_build_id: claim.agent_build_id.clone(),
+            agent_protocol: claim.agent_protocol,
+            supervisor_protocol: FORWARDING_SUPERVISOR_PROTOCOL,
+            token: token.clone(),
+        })
+        .expect("request");
+        request.push(b'\n');
+        {
+            use std::io::Write as _;
+            let mut abandoned =
+                std::os::unix::net::UnixStream::connect(&socket).expect("abandoned client");
+            abandoned.write_all(&request).expect("abandoned request");
+        }
+        drop(std::os::unix::net::UnixStream::connect(&socket).expect("silent client"));
+
+        supervisor_status(&socket, &token, &claim)
+            .await
+            .expect("status after abandoned control clients");
+        assert!(
+            !task.is_finished(),
+            "abandoned control client stopped the supervisor"
+        );
         stop_supervisor(&socket, &token, &claim)
             .await
             .expect("authenticated down");

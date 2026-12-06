@@ -1448,15 +1448,30 @@ struct AgentWorkflow {
 
 impl AgentWorkflow {
     fn create(directory: &Path, key: &Path, selected: &Path, automatic: &Path) -> Self {
-        Self::with_https(directory, key, selected, automatic, None)
+        Self::build(directory, key, selected, automatic, None, true)
     }
 
-    fn with_https(
+    /// A workspace that will outlive revocation of its SSH-agent grant. Its
+    /// `postAttachCommand` must not require the agent, because the hook reruns
+    /// on the first attach after supervisor recovery and would otherwise
+    /// (correctly) fail once the grant is revoked.
+    fn revocable(
+        directory: &Path,
+        key: &Path,
+        selected: &Path,
+        automatic: &Path,
+        origin: &str,
+    ) -> Self {
+        Self::build(directory, key, selected, automatic, Some(origin), false)
+    }
+
+    fn build(
         directory: &Path,
         key: &Path,
         selected: &Path,
         automatic: &Path,
         origin: Option<&str>,
+        post_attach_requires_agent: bool,
     ) -> Self {
         let binary = PathBuf::from(
             std::env::var_os("CDENV_CREDENTIAL_TEST_BINARY")
@@ -1476,6 +1491,13 @@ impl AgentWorkflow {
         let mut config: serde_json::Value =
             serde_json::from_slice(&fs::read(&config_path).expect("config")).expect("config JSON");
         config["containerEnv"] = serde_json::json!({"SSH_AUTH_SOCK": automatic});
+        if !post_attach_requires_agent {
+            config["postAttachCommand"] = serde_json::json!([
+                "/bin/sh",
+                "-c",
+                "printf post-attach > .credential-post-attach"
+            ]);
+        }
         fs::write(
             &config_path,
             serde_json::to_vec(&config).expect("config JSON"),
@@ -1932,12 +1954,12 @@ fn packaged_revocation_suppresses_pending_operations_and_denies_old_clients() {
             .expect("simulated confirmation agent"),
     ));
     wait_for_path(&socket, "simulated confirmation agent");
-    let workflow = AgentWorkflow::with_https(
+    let workflow = AgentWorkflow::revocable(
         temporary.path(),
         &agent.public_key,
         &socket,
         &agent.socket,
-        Some(REVOCATION_ORIGIN),
+        REVOCATION_ORIGIN,
     );
 
     // The host helper records every invocation. In blocking mode it announces

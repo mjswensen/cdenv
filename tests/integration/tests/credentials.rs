@@ -1916,14 +1916,28 @@ impl AgentWorkflow {
     }
 
     fn status(&self, automatic: &Path) -> serde_json::Value {
+        let (status, report) = self.status_report(automatic);
+        require_success(&status, "credential status");
+        report
+    }
+
+    /// Status still reports durable grants as JSON when it exits nonzero
+    /// because the live transport cannot be authenticated.
+    fn status_report(&self, automatic: &Path) -> (Output, serde_json::Value) {
         let status = self
             .spawn(
                 &["credentials", "status", &self.workspace, "--json"],
                 automatic,
             )
             .finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
-        require_success(&status, "credential status");
-        serde_json::from_slice(&status.stdout).expect("status JSON")
+        let report = serde_json::from_slice(&status.stdout).unwrap_or_else(|error| {
+            panic!(
+                "status JSON: {error}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&status.stdout),
+                String::from_utf8_lossy(&status.stderr)
+            )
+        });
+        (status, report)
     }
 }
 
@@ -2202,7 +2216,14 @@ fn packaged_revocation_suppresses_pending_operations_and_denies_old_clients() {
         "unexpected unconfirmed revocation guidance: {}",
         String::from_utf8_lossy(&unconfirmed.stderr)
     );
-    let status = workflow.status(&agent.socket);
+    // The stopped supervisor cannot authenticate, so status fails closed
+    // while still reporting the durable revocation.
+    let (output, status) = workflow.status_report(&agent.socket);
+    assert!(
+        !output.status.success(),
+        "status reported success while the supervisor could not be authenticated"
+    );
+    assert_eq!(status["transport"], "unavailable");
     assert!(status["grants"]["sshAgent"].is_null());
     assert_eq!(status["capabilities"]["ssh-agent"]["configured"], false);
     assert_eq!(

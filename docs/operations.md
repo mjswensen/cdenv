@@ -250,6 +250,11 @@ explicitly granting capabilities to that retained workspace. A durable binding
 receipt left by an interrupted policy write is reported as `binding_pending` and
 allows the explicit enable to retry against only that exact workspace.
 
+`credentials ... --json` prints the shared JSON envelope: one top-level
+`schemaVersion`, the report fields, and `warnings`. The same report appears as
+the `credentials` object in `list --json` and `status --json` without its own
+`schemaVersion`; the enclosing document's version covers it.
+
 State lives at `<root>/credentials/NAME.json` (schema 1, mode `0600`), under a
 mode-`0700` directory, with a private receipt at
 `<root>/workspaces/NAME/credential-binding.json`. Neither is inside the checkout.

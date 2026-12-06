@@ -1413,6 +1413,8 @@ Use versioned envelopes rather than bare arrays:
 
 Use the same pattern for status/doctor and machine-readable errors. Under `--json`, stdout contains one valid JSON document and incidental diagnostics remain off stdout.
 
+Each document has exactly one `schemaVersion`, the top-level envelope field. A command payload flattened into the envelope must not serialize its own `schemaVersion`, and object keys are unique at every depth. Reports nested inside another document, such as the `credentials` object in `list` and `status` output, do not carry a separate version; they are versioned by the enclosing envelope. The JSON output version is independent of on-disk record schemas such as the credential permission record.
+
 Exit behavior:
 
 - `list`: success when local enumeration succeeds, with per-item failures/warnings;

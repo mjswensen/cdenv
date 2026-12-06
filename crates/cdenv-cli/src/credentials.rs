@@ -176,7 +176,6 @@ pub struct CredentialCapabilityStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialStatusReport {
-    schema_version: u32,
     workspace: WorkspaceName,
     permission: CredentialPermissionState,
     revision: Option<u64>,
@@ -246,7 +245,6 @@ pub fn credential_status(root: &CdenvRoot, name: &WorkspaceName) -> CredentialSt
     match inspect_status(root, name) {
         Ok(report) => report,
         Err(error) => CredentialStatusReport {
-            schema_version: CREDENTIAL_PERMISSION_SCHEMA,
             workspace: name.clone(),
             permission: CredentialPermissionState::Unavailable,
             revision: None,
@@ -300,7 +298,6 @@ fn inspect_status(
 ) -> Result<CredentialStatusReport, CredentialCommandError> {
     let Some(record) = load_record(root, name)? else {
         return Ok(CredentialStatusReport {
-            schema_version: CREDENTIAL_PERMISSION_SCHEMA,
             workspace: name.clone(),
             permission: CredentialPermissionState::Absent,
             revision: None,
@@ -339,7 +336,6 @@ fn inspect_status(
     }));
     let capabilities = capability_statuses(&record.grants, permission, transport, backend);
     Ok(CredentialStatusReport {
-        schema_version: CREDENTIAL_PERMISSION_SCHEMA,
         workspace: name.clone(),
         permission,
         revision: Some(record.revision),

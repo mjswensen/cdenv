@@ -17,6 +17,7 @@ use cdenv_core::credential_broker::CredentialUserIdentity;
 use cdenv_core::credentials::{CredentialCapability, HttpsOrigin, SshAgentSelector};
 use cdenv_core::{GenerationId, WorkspaceName};
 use clap::Parser;
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 fn private_tempdir() -> tempfile::TempDir {
@@ -564,6 +565,86 @@ fn unsupported_corrupt_and_oversized_policy_is_value_free_and_never_migrated() {
     }
 }
 
+/// A JSON value check that rejects duplicate object keys at any depth.
+///
+/// `serde_json::Value` silently keeps the last duplicate, so it cannot detect
+/// a flattened payload that repeats an envelope field.
+struct UniqueKeys;
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueKeysVisitor;
+
+        impl<'de> Visitor<'de> for UniqueKeysVisitor {
+            type Value = UniqueKeys;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_unit<E>(self) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<UniqueKeys, A::Error> {
+                while items.next_element::<UniqueKeys>()?.is_some() {}
+                Ok(UniqueKeys)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<UniqueKeys, A::Error> {
+                let mut seen = std::collections::BTreeSet::new();
+                while let Some(key) = entries.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        let _ = entries.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom(format!("duplicate object key `{key}`")));
+                    }
+                    entries.next_value::<UniqueKeys>()?;
+                }
+                Ok(UniqueKeys)
+            }
+        }
+
+        deserializer.deserialize_any(UniqueKeysVisitor)
+    }
+}
+
+fn assert_unique_keys(document: &[u8]) {
+    if let Err(error) = serde_json::from_slice::<UniqueKeys>(document) {
+        panic!("{error}: {}", String::from_utf8_lossy(document));
+    }
+}
+
+#[test]
+fn unique_key_check_rejects_duplicates_at_any_depth() {
+    assert_unique_keys(br#"{"a":1,"b":[{"a":2}],"c":{"a":3}}"#);
+    for duplicate in [
+        br#"{"schemaVersion":1,"schemaVersion":1}"#.as_slice(),
+        br#"{"outer":[{"key":1,"key":2}]}"#.as_slice(),
+    ] {
+        assert!(serde_json::from_slice::<UniqueKeys>(duplicate).is_err());
+    }
+}
+
 #[test]
 fn status_json_is_one_document_with_no_repair_or_backend_lookup() {
     let temporary = private_tempdir();
@@ -579,8 +660,11 @@ fn status_json_is_one_document_with_no_repair_or_backend_lookup() {
         render_credentials_application(&command, &root, &mut stdout, &mut stderr),
         ExitCode::SUCCESS
     );
+    assert_unique_keys(&stdout);
     let json: Value = serde_json::from_slice(&stdout).expect("one JSON document");
     assert_eq!(json["schemaVersion"], 1);
+    assert_eq!(json["workspace"], "project");
+    assert_eq!(json["permission"], "staged");
     assert!(stderr.is_empty());
     assert_eq!(policy_bytes(&root), before);
 }
@@ -711,6 +795,8 @@ fn list_and_detailed_status_share_the_dedicated_permission_facts() {
         serde_json::to_value(status).expect("status JSON")["credentials"],
         dedicated
     );
+    // The enclosing document's envelope owns the only schemaVersion.
+    assert!(dedicated.get("schemaVersion").is_none());
 }
 
 #[test]

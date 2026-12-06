@@ -423,8 +423,12 @@ while removing credential enrollment from a new child. A synchronized revocation
 test also denies an origin during a held host-helper lookup, disables SSH-agent
 during a held signature, checks that an old client's retained endpoint is
 refused, and confirms that supervisor recovery restores no revoked grant and that
-an unacknowledged revocation exits nonzero until a retry confirms it; its CI
-matrix run is pending. The [ADR](adr/0002-opt-in-host-capabilities.md#current-bounded-surface)
+an unacknowledged revocation exits nonzero until a retry confirms it. The full
+native matrix passed all eleven credential tests, including this one, for commit
+[`1a4e6de`](https://github.com/mjswensen/cdenv/commit/1a4e6deab43b83c6a668fc11c9ea6ae4a949e5c8)
+in [CI run 47605245320](https://github.com/mjswensen/cdenv/actions/runs/47605245320)
+on 2026-12-06, on all four matrix legs in both ordinary and
+coverage-instrumented executions. The [ADR](adr/0002-opt-in-host-capabilities.md#current-bounded-surface)
 publishes parser and helper limits. The static helper bounds and validates `get`
 before opening the private socket; `store` and `erase` are successful no-ops and
 unknown operations fail closed.

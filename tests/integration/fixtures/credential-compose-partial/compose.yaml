@@ -1,0 +1,26 @@
+services:
+  primary:
+    image: buildpack-deps:trixie
+    command: ["sleep", "infinity"]
+    volumes:
+      - data:/credential-data
+    labels:
+      cdenv.test.fixture: FIXTURE_NAME
+  worker:
+    image: buildpack-deps:trixie
+    depends_on:
+      - primary
+    entrypoint: ["/bin/sleep", "infinity"]
+    labels:
+      cdenv.test.fixture: FIXTURE_NAME
+  observer:
+    image: buildpack-deps:trixie
+    command: ["sleep", "infinity"]
+    labels:
+      cdenv.test.fixture: FIXTURE_NAME
+volumes:
+  data:
+    name: FIXTURE_NAME
+networks:
+  default:
+    name: FIXTURE_NAME

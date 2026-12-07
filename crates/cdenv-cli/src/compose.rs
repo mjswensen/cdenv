@@ -36,6 +36,8 @@ pub struct ComposeBaseRequest<'a> {
     pub project: ComposeProject<'a>,
     /// Exact primary service.
     pub service: &'a str,
+    /// The normalized image reference, if explicitly declared.
+    pub image: Option<&'a str>,
     /// Whether the resolved service declares `build`.
     pub has_build: bool,
     /// Operation-owned tag applied to the exact Compose-produced image ID.
@@ -65,7 +67,7 @@ pub struct ComposeStopRequest<'a> {
 /// Exact image claim emitted by Compose and tagged by the adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposeBaseClaim {
-    /// Content-addressed image ID claimed by `compose images`.
+    /// Content-addressed ID of the pulled or built image.
     pub image_id: ImageId,
     /// Operation-owned tag applied to that exact ID.
     pub base_tag: String,
@@ -176,7 +178,6 @@ impl ComposeAdapter {
         request: &ComposeBaseRequest<'_>,
         cancellation: &CancellationToken,
     ) -> Result<ComposeBaseClaim, ComposeAdapterError> {
-        validate_project(request.project)?;
         validate_value("service", request.service)?;
         validate_value("base image tag", request.base_tag)?;
         if request.has_build {
@@ -233,14 +234,15 @@ impl ComposeAdapter {
             .await?;
         ensure_success(if request.has_build { "build" } else { "pull" }, &result)?;
 
-        let arguments = compose_arguments(
-            request.project,
-            None,
-            &["images", "--format", "json", request.service],
-        )?;
+        // `compose images` reports images used by existing containers. Before
+        // create there are none, and during rebuild they may use an older image.
+        let default_image = format!("{}-{}", request.project.project_name, request.service);
+        let image = request.image.unwrap_or(&default_image);
+        let arguments =
+            ["image", "inspect", "--format", "{{.Id}}", "--", image].map(OsString::from);
         let result = self
             .run(
-                "compose-images",
+                "compose-image-inspect",
                 &arguments,
                 request.project.working_directory,
                 false,
@@ -248,9 +250,14 @@ impl ComposeAdapter {
                 cancellation,
             )
             .await?;
-        ensure_success("images", &result)?;
+        ensure_success("image inspect", &result)?;
         ensure_complete(&result)?;
-        let image_id = parse_single_image(result.stdout.as_bytes(), request.service)?;
+        let image_id = std::str::from_utf8(result.stdout.as_bytes())
+            .ok()
+            .and_then(|output| ImageId::parse(output.trim()).ok())
+            .ok_or_else(|| ComposeAdapterError::InvalidImageClaim {
+                service: request.service.to_owned(),
+            })?;
 
         let arguments = vec![
             OsString::from("image"),
@@ -323,7 +330,7 @@ impl ComposeAdapter {
         let arguments = compose_arguments(
             request.project,
             Some(override_file.path()),
-            &["ps", "--all", "--format", "json"],
+            &["ps", "--all", "--no-trunc", "--format", "json"],
         )?;
         let result = self
             .run(
@@ -633,38 +640,6 @@ fn parse_dependencies(value: Option<&Value>) -> Result<BTreeSet<String>, Compose
             .collect(),
         Some(_) => Err(ComposeAdapterError::InvalidModel),
     }
-}
-
-#[derive(Deserialize)]
-struct ImageRecord {
-    #[serde(rename = "Service", alias = "service")]
-    service: String,
-    #[serde(rename = "ID", alias = "Id", alias = "id")]
-    id: String,
-}
-
-fn parse_single_image(bytes: &[u8], service: &str) -> Result<ImageId, ComposeAdapterError> {
-    let records = parse_json_records::<ImageRecord>(bytes).map_err(|_| {
-        ComposeAdapterError::InvalidImageClaim {
-            service: service.to_owned(),
-        }
-    })?;
-    let mut matching = records
-        .into_iter()
-        .filter(|record| record.service == service);
-    let Some(record) = matching.next() else {
-        return Err(ComposeAdapterError::InvalidImageClaim {
-            service: service.to_owned(),
-        });
-    };
-    if matching.next().is_some() {
-        return Err(ComposeAdapterError::InvalidImageClaim {
-            service: service.to_owned(),
-        });
-    }
-    ImageId::parse(&record.id).map_err(|_| ComposeAdapterError::InvalidImageClaim {
-        service: service.to_owned(),
-    })
 }
 
 #[derive(Deserialize)]

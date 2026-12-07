@@ -1452,7 +1452,7 @@ struct AgentWorkflow {
 
 impl AgentWorkflow {
     fn create(directory: &Path, key: &Path, selected: &Path, automatic: &Path) -> Self {
-        Self::build(directory, key, selected, automatic, None, |_| {})
+        Self::build(directory, key, selected, automatic, None, |_, _, _| {})
     }
 
     /// A workspace that will outlive revocation of its SSH-agent grant. Its
@@ -1472,7 +1472,7 @@ impl AgentWorkflow {
             selected,
             automatic,
             Some(origin),
-            |config| {
+            |_, _, config| {
                 config["postAttachCommand"] = serde_json::json!([
                     "/bin/sh",
                     "-c",
@@ -1488,7 +1488,7 @@ impl AgentWorkflow {
         selected: &Path,
         automatic: &Path,
         origin: Option<&str>,
-        configure: impl FnOnce(&mut serde_json::Value),
+        configure: impl FnOnce(&Path, &str, &mut serde_json::Value),
     ) -> Self {
         let binary = PathBuf::from(
             std::env::var_os("CDENV_CREDENTIAL_TEST_BINARY")
@@ -1503,12 +1503,13 @@ impl AgentWorkflow {
         fs::create_dir(&home).expect("home");
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("home mode");
         let repository = create_repository(directory, key);
+        let workspace = unique_name("agent-selection");
         // An untrusted container environment must not select a host endpoint.
         let config_path = repository.join(".devcontainer/devcontainer.json");
         let mut config: serde_json::Value =
             serde_json::from_slice(&fs::read(&config_path).expect("config")).expect("config JSON");
         config["containerEnv"] = serde_json::json!({"SSH_AUTH_SOCK": automatic});
-        configure(&mut config);
+        configure(&repository, &workspace, &mut config);
         fs::write(
             &config_path,
             serde_json::to_vec(&config).expect("config JSON"),
@@ -1518,12 +1519,20 @@ impl AgentWorkflow {
             &Command::new("git")
                 .arg("-C")
                 .arg(&repository)
-                .args(["commit", "-am", "container-supplied socket fixture"])
+                .args(["add", ".devcontainer"])
+                .output()
+                .expect("stage fixture"),
+            "stage fixture configuration",
+        );
+        require_success(
+            &Command::new("git")
+                .arg("-C")
+                .arg(&repository)
+                .args(["commit", "-m", "workspace credential fixture"])
                 .output()
                 .expect("commit"),
             "commit container environment",
         );
-        let workspace = unique_name("agent-selection");
         let checkout = root
             .join("workspaces")
             .join(&workspace)
@@ -1657,6 +1666,15 @@ impl AgentWorkflow {
             "credential bridge recovery",
         );
     }
+
+    fn state(&self) -> serde_json::Value {
+        let path = self
+            .root
+            .join("workspaces")
+            .join(&self.workspace)
+            .join("state.json");
+        serde_json::from_slice(&fs::read(path).expect("workspace state")).expect("state JSON")
+    }
 }
 
 impl Drop for AgentWorkflow {
@@ -1730,7 +1748,7 @@ fn packaged_failed_rebuild_revokes_candidate_and_restores_old_credentials() {
         &agent.socket,
         &agent.socket,
         None,
-        |config| {
+        |_, _, config| {
             config["mounts"] = serde_json::json!([format!(
                 "source={},target=/rollback-data,type=volume",
                 resources.0
@@ -1764,16 +1782,7 @@ printf volume-data > /rollback-data/data
     let original = String::from_utf8(containers.stdout).expect("original container ID");
     assert_eq!(original.lines().count(), 1);
     let original = original.trim();
-    let state_path = workflow
-        .root
-        .join("workspaces")
-        .join(&workflow.workspace)
-        .join("state.json");
-    let state = || -> serde_json::Value {
-        serde_json::from_slice(&fs::read(&state_path).expect("workspace state"))
-            .expect("state JSON")
-    };
-    let before = state();
+    let before = workflow.state();
     assert_eq!(before["active"]["containerId"], original);
     workflow.assert_identity(&agent.public_key, &agent.socket);
     require_success(
@@ -1818,7 +1827,7 @@ printf volume-data > /rollback-data/data
         error.contains("replacement failed during BackupRenamed"),
         "{error}"
     );
-    let after = state();
+    let after = workflow.state();
     assert_eq!(after["operation"]["kind"], "idle", "{after}");
     assert_eq!(
         after["active"]["generation"],
@@ -1864,6 +1873,351 @@ test "$(cat .rollback-dirty)" = checkout-data
         "inspect unrelated container after rebuild",
     );
     assert_eq!(unrelated_after.stdout, unrelated_before.stdout);
+}
+
+struct ComposeCredentialResources {
+    name: String,
+    workspace: Option<String>,
+}
+
+impl Drop for ComposeCredentialResources {
+    fn drop(&mut self) {
+        let docker = RollbackResources::spawn_docker;
+        let limit = Duration::from_secs(10);
+        if let Some(containers) = docker(&[
+            "ps",
+            "-aq",
+            "--no-trunc",
+            "--filter",
+            &format!("label=cdenv.test.fixture={}", self.name),
+        ])
+        .try_finish(limit)
+            && containers.status.success()
+        {
+            for id in String::from_utf8_lossy(&containers.stdout).lines() {
+                let _ = docker(&["rm", "-f", id]).try_finish(limit);
+            }
+        }
+        let _ = docker(&["network", "rm", &self.name]).try_finish(limit);
+        let _ = docker(&["volume", "rm", &self.name]).try_finish(limit);
+        if let Some(workspace) = &self.workspace {
+            for generation in [1, 2] {
+                let tag = format!("cdenv/{workspace}-compose-base:{generation}");
+                let _ = docker(&["image", "rm", &tag]).try_finish(limit);
+            }
+        }
+    }
+}
+
+fn docker_text(arguments: &[&str], operation: &str) -> String {
+    let output = RollbackResources::docker(arguments);
+    require_success(&output, operation);
+    String::from_utf8(output.stdout)
+        .expect("Docker text output")
+        .trim()
+        .to_owned()
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the partial replacement and credential assertions in transaction order"
+)]
+fn packaged_compose_partial_replacement_isolates_credentials_until_explicit_recovery() {
+    let shared = std::env::var_os("CDENV_INTEGRATION_SHARED_TMP")
+        .map_or_else(std::env::temp_dir, PathBuf::from);
+    let temporary = tempfile::tempdir_in(shared).expect("Compose credential fixture directory");
+    let agent = Agent::start(temporary.path());
+    let socket = temporary.path().join("confirmation.sock");
+    let policy = temporary.path().join("confirmation-policy");
+    let pending = temporary.path().join("confirmation-pending");
+    fs::write(&policy, "allow").expect("allow policy");
+    let _confirmation = BoundedChild(Some(
+        Command::new(env!("CARGO_BIN_EXE_credential-confirmation-agent"))
+            .args([&socket, &agent.socket, &policy, &pending])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("simulated confirmation agent"),
+    ));
+    wait_for_path(&socket, "simulated confirmation agent");
+
+    let mut resources = ComposeCredentialResources {
+        name: unique_name("credential-compose"),
+        workspace: None,
+    };
+    let compose_yaml = include_str!("../fixtures/credential-compose-partial/compose.yaml")
+        .replace("FIXTURE_NAME", &resources.name);
+    let workflow = AgentWorkflow::build(
+        temporary.path(),
+        &agent.public_key,
+        &socket,
+        &agent.socket,
+        None,
+        |repository, workspace, config| {
+            resources.workspace = Some(workspace.to_owned());
+            fs::write(repository.join(".devcontainer/compose.yaml"), &compose_yaml)
+                .expect("Compose fixture");
+            *config = serde_json::json!({
+                "dockerComposeFile": "compose.yaml",
+                "service": "primary",
+                "runServices": ["primary", "worker"],
+                "workspaceFolder": "/workspaces/credential-release-gate"
+            });
+        },
+    );
+    let before = workflow.state();
+    let project = before["active"]["scenario"]["project"]
+        .as_str()
+        .expect("recorded Compose project");
+    assert_eq!(
+        before["active"]["scenario"]["managedServices"],
+        serde_json::json!(["primary", "worker"])
+    );
+    let service_id = |service: &str| {
+        let id = docker_text(
+            &[
+                "ps",
+                "-aq",
+                "--no-trunc",
+                "--filter",
+                &format!("label=com.docker.compose.project={project}"),
+                "--filter",
+                &format!("label=com.docker.compose.service={service}"),
+            ],
+            "find exact Compose service",
+        );
+        assert_eq!(id.len(), 64, "expected one full ID for {service}: {id:?}");
+        id
+    };
+    let original = service_id("primary");
+    let original_worker = service_id("worker");
+    let docker = RollbackResources::docker;
+    let compose_file = workflow.checkout.join(".devcontainer/compose.yaml");
+    require_success(
+        &docker(&[
+            "compose",
+            "--project-directory",
+            workflow.checkout.to_str().expect("checkout path"),
+            "--project-name",
+            project,
+            "--file",
+            compose_file.to_str().expect("Compose file path"),
+            "up",
+            "--detach",
+            "--no-deps",
+            "observer",
+        ]),
+        "start unmanaged service in the same Compose project",
+    );
+    require_success(
+        &docker(&[
+            "run",
+            "-d",
+            "--label",
+            &format!("cdenv.test.fixture={}", resources.name),
+            "--name",
+            &resources.name,
+            "buildpack-deps:trixie",
+            "sleep",
+            "infinity",
+        ]),
+        "start unrelated container",
+    );
+    let inspect_running = |container: &str| {
+        docker_text(
+            &[
+                "inspect",
+                "--format",
+                "{{.Id}} {{.State.Running}} {{.State.StartedAt}}",
+                container,
+            ],
+            "inspect container identity and start time",
+        )
+    };
+    let observer = service_id("observer");
+    let unaffected = || (inspect_running(&observer), inspect_running(&resources.name));
+    let unaffected_before = unaffected();
+    assert!(unaffected_before.0.contains(" true "));
+    assert!(unaffected_before.1.contains(" true "));
+    let verify_primary = |id: &str, state: &serde_json::Value, generation: u64| {
+        let actual = docker_text(
+            &[
+                "container",
+                "inspect",
+                "--format",
+                concat!(
+                    "{{.Id}} {{.Image}} {{.State.Running}} ",
+                    "{{index .Config.Labels \"cdenv.installation\"}} ",
+                    "{{index .Config.Labels \"cdenv.workspace\"}} ",
+                    "{{index .Config.Labels \"cdenv.generation\"}}"
+                ),
+                id,
+            ],
+            "inspect the primary independently through Docker",
+        );
+        assert_eq!(state["active"]["containerId"], id);
+        assert_eq!(state["active"]["generation"], generation);
+        assert_eq!(
+            actual,
+            format!(
+                "{id} {} true {} {} {generation}",
+                state["active"]["imageId"].as_str().expect("image ID"),
+                state["installationId"].as_str().expect("installation ID"),
+                workflow.workspace
+            )
+        );
+    };
+    verify_primary(&original, &before, 1);
+    assert_eq!(
+        workflow.status(&agent.socket)["capabilities"]["ssh-agent"]["active"],
+        true
+    );
+    let old = workflow
+        .ssh(
+            r#"timeout 10 ssh-add -T .devcontainer/fixture-agent-key.pub &&
+               printf volume-data > /credential-data/data &&
+               printf checkout-data > .credential-compose-dirty &&
+               printf '%s\n' "$SSH_AUTH_SOCK""#,
+            &agent.socket,
+        )
+        .finish(AGENT_PUBLIC_COMMAND_TIMEOUT);
+    require_success(&old, "original primary signs and writes fixture data");
+    let old_socket = String::from_utf8(old.stdout).expect("old endpoint");
+    let old_socket = old_socket.trim();
+    assert!(old_socket.starts_with('/'));
+
+    // Compose starts the primary before trying to start this dependent service.
+    fs::write(
+        &compose_file,
+        compose_yaml.replace("/bin/sleep", "/missing-fixture-entrypoint"),
+    )
+    .expect("arm worker startup failure");
+    fs::write(&policy, "timeout").expect("hold the original client's signature");
+    let old_client = workflow.ssh(
+        "ssh-add -T .devcontainer/fixture-agent-key.pub && touch .credential-compose-old-signed",
+        &agent.socket,
+    );
+    wait_for_path(&pending, "original generation's pending signature");
+    let rebuild = workflow.invoke(&["rebuild", &workflow.workspace], &agent.socket);
+    assert!(
+        !rebuild.status.success(),
+        "expected partial rebuild; stdout: {}",
+        String::from_utf8_lossy(&rebuild.stdout)
+    );
+    let interrupted = workflow.state();
+    assert_eq!(interrupted["active"], before["active"]);
+    let recovery = &interrupted["interruptedComposeRebuild"];
+    assert_eq!(
+        recovery["phase"],
+        "recreation",
+        "{interrupted}\n{}",
+        String::from_utf8_lossy(&rebuild.stderr)
+    );
+    assert_eq!(recovery["generation"], 2);
+    let candidate = service_id("primary");
+    let worker = service_id("worker");
+    assert_ne!(candidate, original);
+    assert_ne!(worker, original_worker);
+    assert_eq!(
+        recovery["partial"]["services"]["primary"],
+        serde_json::json!({
+            "state": "present", "container": candidate, "running": true, "health": "healthy"
+        })
+    );
+    assert_eq!(
+        recovery["partial"]["services"]["worker"],
+        serde_json::json!({
+            "state": "present", "container": worker, "running": false, "health": "unknown"
+        })
+    );
+    assert!(
+        !old_client
+            .finish(AGENT_PUBLIC_COMMAND_TIMEOUT)
+            .status
+            .success()
+    );
+    wait_for_path_removal(&pending, "original generation's signature cancellation");
+    let (status, report) = workflow.status_report(&agent.socket);
+    assert!(!status.status.success(), "{report}");
+    assert_eq!(report["capabilities"]["ssh-agent"]["active"], false);
+    assert_eq!(unaffected(), unaffected_before);
+
+    fs::write(&compose_file, compose_yaml).expect("restore working sidecar");
+    assert!(
+        !workflow
+            .invoke(&["up", &workflow.workspace], &agent.socket)
+            .status
+            .success(),
+        "ordinary up must not adopt the uncommitted primary"
+    );
+    assert_eq!(workflow.state()["active"], before["active"]);
+    assert_eq!(service_id("primary"), candidate);
+    require_success(
+        &docker(&[
+            "exec",
+            "-w",
+            "/workspaces/credential-release-gate",
+            "-e",
+            &format!("SSH_AUTH_SOCK={old_socket}"),
+            &candidate,
+            "/bin/sh",
+            "-ec",
+            r#"
+test ! -e "$HOME/.cdenv/credentials"
+rc=0
+timeout 10 ssh-add -T .devcontainer/fixture-agent-key.pub || rc=$?
+test "$rc" = 2
+test "$(cat /credential-data/data)" = volume-data
+test "$(cat .credential-compose-dirty)" = checkout-data
+"#,
+        ]),
+        "failed primary cannot use the old endpoint; its checkout and volume are intact",
+    );
+
+    fs::write(&policy, "allow").expect("allow recovered signatures");
+    require_success(
+        &workflow.invoke(&["rebuild", &workflow.workspace], &agent.socket),
+        "explicit Compose recovery",
+    );
+    let recovered = workflow.state();
+    let primary = service_id("primary");
+    assert_ne!(primary, original);
+    assert_ne!(primary, candidate);
+    assert_eq!(recovered["operation"]["kind"], "idle");
+    assert!(recovered["interruptedComposeRebuild"].is_null());
+    verify_primary(&primary, &recovered, 2);
+    for replaced in [&original, &candidate, &worker] {
+        assert!(!docker(&["container", "inspect", replaced]).status.success());
+    }
+    assert!(inspect_running(&service_id("worker")).contains(" true "));
+    assert_eq!(
+        workflow.status(&agent.socket)["capabilities"]["ssh-agent"]["active"],
+        true
+    );
+    require_success(
+        &workflow
+            .ssh(
+                &format!(
+                    r#"
+set -e
+test "$SSH_AUTH_SOCK" != '{old_socket}'
+timeout 10 ssh-add -T .devcontainer/fixture-agent-key.pub
+rc=0
+SSH_AUTH_SOCK='{old_socket}' timeout 10 ssh-add -T .devcontainer/fixture-agent-key.pub || rc=$?
+test "$rc" = 2
+test "$(cat /credential-data/data)" = volume-data
+test "$(cat .credential-compose-dirty)" = checkout-data
+test ! -e .credential-compose-old-signed
+"#
+                ),
+                &agent.socket,
+            )
+            .finish(AGENT_PUBLIC_COMMAND_TIMEOUT),
+        "only the recovered primary signs; old replies and endpoints stay isolated",
+    );
+    assert_eq!(unaffected(), unaffected_before);
 }
 
 #[test]

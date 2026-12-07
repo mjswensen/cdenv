@@ -208,6 +208,8 @@ jobs:
         with:
           version: ${{ matrix.docker }}
           set-host: true
+          # Serve cached Docker Hub fixture images before falling back to Docker Hub.
+          daemon-config: '{"registry-mirrors":["https://mirror.gcr.io"]}'
       - name: Set up minimum Docker CLI independently of minimum Engine
         if: matrix.baseline == 'minimum'
         env:

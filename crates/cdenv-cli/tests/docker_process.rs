@@ -226,7 +226,7 @@ async fn cancellation_terminates_the_entire_owned_process_group() {
     executable(
         &fake,
         &format!(
-            "#!/bin/sh\n: > '{}'\n(sleep 1; : > '{}') &\nwait\n",
+            "#!/bin/sh\n(trap '' TERM; : > '{}'; sleep 5; : > '{}') &\nwait\n",
             started.display(),
             survived.display()
         ),
@@ -256,11 +256,11 @@ async fn cancellation_terminates_the_entire_owned_process_group() {
     }
 
     cancellation.cancel();
-    let error = child
+    let error = tokio::time::timeout(Duration::from_secs(10), child)
         .await
+        .expect("runner should finish after escalating to SIGKILL")
         .expect("runner task should not panic")
         .expect_err("cancellation should fail the operation");
-    tokio::time::sleep(Duration::from_millis(1100)).await;
 
     assert!(matches!(error, ProcessError::Cancelled { .. }));
     assert!(!survived.exists());
@@ -286,5 +286,5 @@ async fn control_probe_deadline_is_bounded_but_unbounded_work_has_no_default_tim
         .await
         .expect_err("bounded probe should time out");
 
-    assert!(matches!(error, ProcessError::TimedOut { .. }));
+    assert!(matches!(error, ProcessError::TimedOut { .. }), "{error:?}");
 }

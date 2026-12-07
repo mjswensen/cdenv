@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+#[cfg(unix)]
 const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_CAPTURE_BYTES: usize = 1024 * 1024;
 const DEFAULT_LOG_BYTES: usize = 1024 * 1024;
@@ -604,51 +605,36 @@ async fn wait_for_child(
     cancellation: &CancellationToken,
 ) -> Result<ExitStatus, ProcessError> {
     let started = Instant::now();
-    let mut termination_started = None;
-    let mut reason = None;
     loop {
         if let Some(status) = child.try_wait().map_err(|source| ProcessError::Wait {
             operation: request.operation,
             source,
         })? {
-            return match reason {
-                Some(TerminationReason::Cancelled) => Err(ProcessError::Cancelled {
-                    operation: request.operation,
-                }),
-                Some(TerminationReason::TimedOut(timeout)) => Err(ProcessError::TimedOut {
-                    operation: request.operation,
-                    timeout,
-                }),
-                None => Ok(status),
-            };
+            return Ok(status);
         }
         let timed_out = match request.deadline {
             ProcessDeadline::Control(timeout) if started.elapsed() >= timeout => Some(timeout),
             ProcessDeadline::Unbounded | ProcessDeadline::Control(_) => None,
         };
-        if termination_started.is_none() && (cancellation.is_cancelled() || timed_out.is_some()) {
-            terminate_process_group(child, false).map_err(|source| ProcessError::Wait {
-                operation: request.operation,
-                source,
-            })?;
-            termination_started = Some(Instant::now());
-            reason =
-                Some(timed_out.map_or(TerminationReason::Cancelled, TerminationReason::TimedOut));
-        } else if termination_started.is_some_and(|instant| instant.elapsed() >= TERMINATION_GRACE)
-        {
-            terminate_process_group(child, true).map_err(|source| ProcessError::Wait {
-                operation: request.operation,
-                source,
-            })?;
+        if cancellation.is_cancelled() || timed_out.is_some() {
+            terminate_and_reap(child)
+                .await
+                .map_err(|source| ProcessError::Wait {
+                    operation: request.operation,
+                    source,
+                })?;
+            return Err(match timed_out {
+                Some(timeout) => ProcessError::TimedOut {
+                    operation: request.operation,
+                    timeout,
+                },
+                None => ProcessError::Cancelled {
+                    operation: request.operation,
+                },
+            });
         }
         sleep(POLL_INTERVAL).await;
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum TerminationReason {
-    Cancelled,
-    TimedOut(Duration),
 }
 
 #[cfg(unix)]
@@ -660,7 +646,7 @@ fn configure_process_group(command: &mut Command) {
 const fn configure_process_group(_command: &mut Command) {}
 
 #[cfg(unix)]
-fn terminate_process_group(child: &mut Child, force: bool) -> io::Result<()> {
+async fn terminate_and_reap(child: &mut Child) -> io::Result<()> {
     use nix::sys::signal::{Signal, killpg};
     use nix::unistd::Pid;
 
@@ -671,20 +657,31 @@ fn terminate_process_group(child: &mut Child, force: bool) -> io::Result<()> {
     )
     .map(Pid::from_raw)
     .map_err(|_| io::Error::other("process identifier exceeds platform range"))?;
-    let signal = if force {
-        Signal::SIGKILL
-    } else {
-        Signal::SIGTERM
-    };
-    match killpg(process_group, signal) {
+    let signal_group = |signal| match killpg(process_group, signal) {
         Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
-        Err(error) => Err(io::Error::other(error)),
+        Err(error) => Err(error),
+    };
+    // Descendants can outlive the leader. Keep its PID reserved until the
+    // final signal so it cannot be reused for an unrelated process group.
+    signal_group(Signal::SIGTERM).map_err(io::Error::other)?;
+    sleep(TERMINATION_GRACE).await;
+    if let Err(error) = signal_group(Signal::SIGKILL) {
+        // Darwin can report EPERM for a group containing only zombies.
+        if cfg!(target_os = "macos")
+            && error == nix::errno::Errno::EPERM
+            && child.try_wait()?.is_some()
+        {
+            return Ok(());
+        }
+        return Err(io::Error::other(error));
     }
+    child.wait().await?;
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn terminate_process_group(child: &mut Child, _force: bool) -> io::Result<()> {
-    child.start_kill()
+async fn terminate_and_reap(child: &mut Child) -> io::Result<()> {
+    child.kill().await
 }
 
 #[cfg(unix)]

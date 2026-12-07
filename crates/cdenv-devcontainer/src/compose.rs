@@ -277,8 +277,6 @@ struct ServiceOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
     image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    build: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pull_policy: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     working_dir: Option<String>,
@@ -388,7 +386,8 @@ fn render_override(
     service.command = inputs.primary_override.command.map(<[String]>::to_vec);
     if let Some(image) = inputs.primary_override.image {
         service.image = Some(image.to_owned());
-        service.build = Some(serde_json::Value::Null);
+        // Compose rejects `build: null` in an override. The adapter starts
+        // services with `--no-build`, using the already prepared image.
         service.pull_policy = Some("never");
     }
     serde_json::to_vec(&OverrideDocument { services }).map_err(|_| ComposePlanningError::Encoding)

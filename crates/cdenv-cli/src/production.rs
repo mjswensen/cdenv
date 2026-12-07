@@ -110,6 +110,7 @@ struct ProductionComposePlan {
     plan: ComposePlan,
     primary_service: String,
     primary_has_build: bool,
+    primary_image: Option<String>,
     base_tag: String,
 }
 
@@ -386,7 +387,7 @@ impl ReconciliationPlanner for ProductionPlanner<'_> {
                     },
                 )
                 .map_err(message)?;
-                let primary_has_build = model.services[&compose_scenario.service].has_build;
+                let primary = &model.services[&compose_scenario.service];
                 let active_scenario = ActiveScenario::Compose {
                     project: compose_plan.project_name().to_owned(),
                     managed_services: compose_plan.managed_services().to_vec(),
@@ -397,7 +398,8 @@ impl ReconciliationPlanner for ProductionPlanner<'_> {
                         files,
                         plan: compose_plan,
                         primary_service: compose_scenario.service.clone(),
-                        primary_has_build,
+                        primary_has_build: primary.has_build,
+                        primary_image: primary.image.clone(),
                         base_tag,
                     }),
                 )
@@ -620,6 +622,7 @@ impl EnvironmentReconciler<ProductionPlan> for ProductionEnvironment<'_> {
                         &ComposeBaseRequest {
                             project,
                             service: &compose.primary_service,
+                            image: compose.primary_image.as_deref(),
                             has_build: compose.primary_has_build,
                             base_tag: &compose.base_tag,
                             no_cache: self.no_cache,
@@ -3071,6 +3074,7 @@ impl ComposeRebuildRuntime<PreparedRebuildPlan<ProductionPlan>> for ProductionCo
                 &ComposeBaseRequest {
                     project,
                     service: &compose.primary_service,
+                    image: compose.primary_image.as_deref(),
                     has_build: compose.primary_has_build,
                     base_tag: &compose.base_tag,
                     no_cache,

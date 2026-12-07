@@ -122,7 +122,7 @@ fn plan_compose_generates_canonical_secret_bearing_final_override() {
 
     assert_eq!(
         std::str::from_utf8(plan.override_json()).expect("UTF-8 JSON"),
-        r#"{"services":{"app":{"labels":{"cdenv.generation":"2","cdenv.installation":"installation","cdenv.profile":"cdenv-devcontainer-v1","cdenv.workspace":"workspace"},"image":"cdenv/final@sha256:abc","build":null,"pull_policy":"never","working_dir":"/workspace/demo","volumes":[{"type":"bind","source":"/outside/checkout","target":"/workspace/demo"}],"environment":{"TOKEN":"secret-value"},"ports":["127.0.0.1:3000:3000","0.0.0.0:8080:80"],"user":"developer","init":true,"entrypoint":["/opt/cdenv/entrypoint"],"command":["sleep","infinity"]},"db":{"labels":{"cdenv.generation":"2","cdenv.installation":"installation","cdenv.profile":"cdenv-devcontainer-v1","cdenv.workspace":"workspace"}}}}"#
+        r#"{"services":{"app":{"labels":{"cdenv.generation":"2","cdenv.installation":"installation","cdenv.profile":"cdenv-devcontainer-v1","cdenv.workspace":"workspace"},"image":"cdenv/final@sha256:abc","pull_policy":"never","working_dir":"/workspace/demo","volumes":[{"type":"bind","source":"/outside/checkout","target":"/workspace/demo"}],"environment":{"TOKEN":"secret-value"},"ports":["127.0.0.1:3000:3000","0.0.0.0:8080:80"],"user":"developer","init":true,"entrypoint":["/opt/cdenv/entrypoint"],"command":["sleep","infinity"]},"db":{"labels":{"cdenv.generation":"2","cdenv.installation":"installation","cdenv.profile":"cdenv-devcontainer-v1","cdenv.workspace":"workspace"}}}}"#
     );
 }
 

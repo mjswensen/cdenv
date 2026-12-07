@@ -9,6 +9,7 @@ use serde::Deserialize;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
+use crate::bollard::{COMPOSE_PROJECT_LABEL, COMPOSE_SERVICE_LABEL};
 use crate::{
     ActiveGeneration, AgentArtifactProvider, AttachedExec, BollardAdapter, BollardAdapterError,
     CancellationToken, CdenvRoot, ContainerDiscoveryScope, ContainerExpectation, DockerEndpoint,
@@ -386,13 +387,15 @@ impl ProxyEngine for BollardProxyEngine {
         if matches.is_empty() {
             return Err(ProxyRuntimeError::Missing);
         }
-        if matches.len() != 1 {
+        let compose = target.active.scenario().compose();
+        if compose.is_none() && matches.len() != 1 {
             return Err(ProxyRuntimeError::Ambiguous);
         }
-        if matches[0].id != *target.container() {
-            return Err(ProxyRuntimeError::Replaced);
-        }
-        if !matches[0].is_running() {
+        let recorded = matches
+            .iter()
+            .find(|container| container.id == *target.container())
+            .ok_or(ProxyRuntimeError::Replaced)?;
+        if !recorded.is_running() {
             return Err(ProxyRuntimeError::Stopped);
         }
         let inspection = self
@@ -402,13 +405,24 @@ impl ProxyEngine for BollardProxyEngine {
             .map_err(|error| runtime_docker(&error))?;
         let image = ImageId::parse(target.active.image_id())
             .map_err(|_| ProxyRuntimeError::IdentityMismatch)?;
-        let compose = target.active.scenario().compose();
         let (project, service) = if let Some((project, managed)) = compose {
             let service = inspection
                 .labels
-                .get("com.docker.compose.service")
+                .get(COMPOSE_SERVICE_LABEL)
                 .filter(|service| managed.contains(service))
                 .ok_or(ProxyRuntimeError::IdentityMismatch)?;
+            // Sidecars share the generation labels. Only a duplicate claim
+            // for the recorded primary's project and service is ambiguous.
+            if matches.iter().any(|container| {
+                container.id != *target.container()
+                    && container
+                        .labels
+                        .get(COMPOSE_PROJECT_LABEL)
+                        .is_some_and(|label| label == project)
+                    && container.labels.get(COMPOSE_SERVICE_LABEL) == Some(service)
+            }) {
+                return Err(ProxyRuntimeError::Ambiguous);
+            }
             (Some(project), Some(service.as_str()))
         } else {
             (None, None)

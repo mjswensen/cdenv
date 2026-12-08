@@ -1592,8 +1592,16 @@ impl AgentWorkflow {
     }
 
     fn spawn(&self, arguments: &[&str], automatic: &Path) -> BoundedChild {
+        let mut command = Command::new(&self.binary);
+        // Keep Docker's plugin lookup on the same configuration as the suite's
+        // prerequisite checks, even though cdenv uses an isolated home.
+        if std::env::var_os("DOCKER_CONFIG").is_none_or(|path| path.is_empty())
+            && let Some(home) = std::env::home_dir()
+        {
+            command.env("DOCKER_CONFIG", home.join(".docker"));
+        }
         BoundedChild(Some(
-            Command::new(&self.binary)
+            command
                 .args(["--root", self.root.to_str().expect("root")])
                 .args(arguments)
                 .env("HOME", &self.home)

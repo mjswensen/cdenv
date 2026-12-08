@@ -36,7 +36,7 @@ use crate::{
     ProcessHostSshAgentEnvironment, SelectedHostSshAgent, atomic_write, ensure_lock_file,
     ensure_private_directory, serve_host_credential_broker,
 };
-use crate::{LockBehavior, LockGuard, LockMode};
+use crate::{LockBehavior, LockError, LockGuard, LockMode};
 
 /// Private host-supervisor protocol version.
 pub const FORWARDING_SUPERVISOR_PROTOCOL: u32 = 2;
@@ -1193,6 +1193,28 @@ pub async fn stop_supervisor(
     claim: &SupervisorClaim<'_>,
 ) -> Result<SupervisorState, ForwardingSupervisorError> {
     control_request(socket, token, claim, ControlCommand::Down, "down").await
+}
+
+pub(crate) async fn wait_for_supervisor_shutdown(
+    lifetime_lock: &Path,
+) -> Result<(), ForwardingSupervisorError> {
+    // The acknowledgement precedes transport and runtime-file cleanup. Wait
+    // for ownership to be released before publishing a replacement manifest.
+    tokio::time::timeout(SUPERVISOR_CONTROL_TIMEOUT, async {
+        loop {
+            match LockGuard::acquire(lifetime_lock, LockMode::Exclusive, LockBehavior::FailFast) {
+                Ok(_) => return Ok(()),
+                Err(LockError::Contended { .. }) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(error) => {
+                    return Err(ForwardingSupervisorError::Runtime(error.to_string()));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| ForwardingSupervisorError::Runtime("supervisor shutdown timed out".to_owned()))?
 }
 
 async fn control_request(

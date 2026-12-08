@@ -133,7 +133,11 @@ if cdenv --root "$root" ssh "$workspace" -- true >"$work/missing-manifest.out" 2
   echo "SSH unexpectedly ignored a missing no-hook lifecycle manifest" >&2
   exit 1
 fi
-grep -q 'cannot read lifecycle manifest' "$work/missing-manifest.log"
+if ! grep -q 'cannot read lifecycle manifest' "$work/missing-manifest.log"; then
+  echo "SSH did not report the missing lifecycle manifest" >&2
+  cat "$work/missing-manifest.log" >&2
+  exit 1
+fi
 cdenv --root "$root" up "$workspace"
 cdenv --root "$root" ssh "$workspace" -- printf recovered-no-hook | grep -qx recovered-no-hook
 
@@ -211,7 +215,11 @@ if cdenv --root "$root" ssh "$workspace" -- true >"$work/corrupt-manifest.out" 2
   echo "SSH unexpectedly ignored a corrupt configured-hook lifecycle manifest" >&2
   exit 1
 fi
-grep -q 'invalid lifecycle manifest' "$work/corrupt-manifest.log"
+if ! grep -q 'invalid lifecycle manifest' "$work/corrupt-manifest.log"; then
+  echo "SSH did not report the corrupt lifecycle manifest" >&2
+  cat "$work/corrupt-manifest.log" >&2
+  exit 1
+fi
 cdenv --root "$root" up "$workspace"
 cdenv --root "$root" ssh "$workspace" -- \
   'test "$(cat /data/post-attach-count)" = x && printf configured-hook' | grep -qx configured-hook

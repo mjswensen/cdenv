@@ -1098,17 +1098,19 @@ async fn reconcile_forwarding(
     {
         let state = load_supervisor_state(&paths.supervisor_state_file()).map_err(message)?;
         let token = supervisor_control_token(&state).to_owned();
-        if stop_supervisor(&paths.supervisor_socket(), &token, &claim)
-            .await
-            .is_err()
-        {
-            crate::forwarding::remove_stale_supervisor_runtime(
+        match stop_supervisor(&paths.supervisor_socket(), &token, &claim).await {
+            Ok(_) => {
+                crate::forwarding::wait_for_supervisor_shutdown(&paths.supervisor_lifetime_lock())
+                    .await
+                    .map_err(message)?;
+            }
+            Err(_) => crate::forwarding::remove_stale_supervisor_runtime(
                 &paths.supervisor_socket(),
                 &paths.supervisor_state_file(),
                 &paths.supervisor_lifetime_lock(),
                 &claim,
             )
-            .map_err(message)?;
+            .map_err(message)?,
         }
     }
     if desired.is_empty() && credential_lease.is_none() {

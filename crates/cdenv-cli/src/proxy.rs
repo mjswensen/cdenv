@@ -488,6 +488,12 @@ impl ProxyEngine for BollardProxyEngine {
             .write_all(&stderr.bytes)
             .await
             .map_err(|error| ProxyRuntimeError::Stream(bounded(error.to_string())))?;
+        // The proxy can exit immediately on attach failure. Drain Tokio's
+        // pending stderr write before the runtime shuts down in the background.
+        diagnostics
+            .flush()
+            .await
+            .map_err(|error| ProxyRuntimeError::Stream(bounded(error.to_string())))?;
         result.map_err(|_| ProxyRuntimeError::PostAttachFailed)
     }
 

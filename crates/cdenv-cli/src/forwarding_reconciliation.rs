@@ -3,7 +3,6 @@
 use std::error::Error;
 use std::future::Future;
 use std::net::Ipv4Addr;
-use std::time::Duration;
 
 use cdenv_core::{
     AgentBuildId, ForwardingEndpoint, ForwardingEndpointAssignment, InstallationId, TcpPort,
@@ -11,12 +10,11 @@ use cdenv_core::{
 use cdenv_devcontainer::{ForwardRequest, ForwardTargetHost, PortPlan, PortProtocol};
 use thiserror::Error;
 
-use crate::forwarding::SUPERVISOR_CONTROL_TIMEOUT;
+use crate::forwarding::wait_for_supervisor_shutdown;
 use crate::{
     ActiveForwarding, CdenvRoot, DeclaredForward, ForwardProtocol, ForwardingStopOutcome,
-    ForwardingSupervisorError, ForwardingSupervisorStop, LockBehavior, LockError, LockGuard,
-    LockMode, ManagedPathState, SupervisorClaim, inspect_supervisor_runtime, load_supervisor_state,
-    stop_supervisor, supervisor_control_token,
+    ForwardingSupervisorError, ForwardingSupervisorStop, ManagedPathState, SupervisorClaim,
+    inspect_supervisor_runtime, load_supervisor_state, stop_supervisor, supervisor_control_token,
 };
 
 /// Lowest non-privileged TCP port on supported Unix hosts.
@@ -330,26 +328,7 @@ impl ScopedForwardingSupervisor {
             &claim,
         )
         .await?;
-        // The acknowledgement precedes transport and runtime-file cleanup. A replacement
-        // supervisor must not publish its state until the previous one releases ownership.
-        let lock = paths.supervisor_lifetime_lock();
-        tokio::time::timeout(SUPERVISOR_CONTROL_TIMEOUT, async {
-            loop {
-                match LockGuard::acquire(&lock, LockMode::Exclusive, LockBehavior::FailFast) {
-                    Ok(_) => return Ok(()),
-                    Err(LockError::Contended { .. }) => {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                    Err(error) => {
-                        return Err(ForwardingSupervisorError::Runtime(error.to_string()));
-                    }
-                }
-            }
-        })
-        .await
-        .map_err(|_| {
-            ForwardingSupervisorError::Runtime("supervisor shutdown timed out".to_owned())
-        })??;
+        wait_for_supervisor_shutdown(&paths.supervisor_lifetime_lock()).await?;
         Ok(ForwardingStopOutcome::Stopped)
     }
 }
